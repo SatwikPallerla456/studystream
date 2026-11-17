@@ -27,12 +27,13 @@ class ReaderCancellation {
     _listeners.clear();
   }
 
-  void onCancel(void Function() listener) {
+  void Function() onCancel(void Function() listener) {
     if (_cancelled) {
       listener();
     } else {
       _listeners.add(listener);
     }
+    return () => _listeners.remove(listener);
   }
 
   void check() {

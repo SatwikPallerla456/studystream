@@ -177,14 +177,26 @@ class MediaCatalogRepository {
   }
 
   Future<void> setLibraryKind(String libraryId, LibraryKind kind) async {
-    final old = (await record('library:$libraryId'))?.data ?? {};
-    await save(
-      'library:$libraryId',
-      'library',
-      libraryId,
-      {...old, 'type': kind.name},
-      changedFields: {'type'},
-    );
+    final changed = await db.transaction(() async {
+      final old = (await record('library:$libraryId'))?.data ?? {};
+      if (old['type'] == kind.name) return false;
+      await save(
+        'library:$libraryId',
+        'library',
+        libraryId,
+        {...old, 'type': kind.name},
+        changedFields: {'type'},
+      );
+      await db.customStatement(
+        """UPDATE library_processing_jobs SET state='queued',attempts=0,retry_at=0,
+        error_code=NULL,lease=NULL,updated_at=?
+        WHERE library_id=? AND kind IN ('organize','identify')""",
+        [DateTime.now().millisecondsSinceEpoch, libraryId],
+      );
+      db.notifyUpdates({TableUpdate.onTable(db.appSettings)});
+      return true;
+    });
+    if (!changed) return;
     var cursor = '';
     while (true) {
       final rows = await db
@@ -257,35 +269,51 @@ class MediaCatalogRepository {
 
   Future<void> relinkSource(LibrarySource source, String root) async {
     final normalized = p.normalize(p.absolute(root));
-    for (final other in await sources(source.libraryId)) {
-      if (other.id != source.id &&
-          (p.equals(other.root, normalized) ||
-              p.isWithin(other.root, normalized) ||
-              p.isWithin(normalized, other.root))) {
-        throw const FormatException('Source folders must not overlap');
-      }
-    }
     await db.transaction(() async {
-      await LibrarySourceStore(db).backfill();
-      final assets = await db
-          .customSelect(
-            'SELECT * FROM item_assets WHERE source_id = ?',
-            variables: [Variable(source.id)],
-          )
-          .get();
-      for (final asset in assets) {
-        final path = p.normalize(
-          p.join(normalized, asset.data['relative_path'] as String),
-        );
-        if (!p.isWithin(normalized, path))
-          throw const FormatException('Asset is outside the relinked source');
-        await db.customStatement(
-          'UPDATE items SET file_path = ? WHERE id = ? AND library_id = ?',
-          [path, asset.data['item_id'], source.libraryId],
-        );
+      final registered = await sources(source.libraryId);
+      if (!registered.any(
+        (other) => other.id == source.id && p.equals(other.root, source.root),
+      )) {
+        throw const FormatException('The source changed. Reopen settings.');
+      }
+      if (p.equals(source.root, normalized)) return;
+      for (final other in registered) {
+        if (other.id != source.id &&
+            (p.equals(other.root, normalized) ||
+                p.isWithin(other.root, normalized) ||
+                p.isWithin(normalized, other.root))) {
+          throw const FormatException('Source folders must not overlap');
+        }
+      }
+      final store = LibrarySourceStore(db);
+      await store.invalidateScans(source.id);
+      await store.backfill(libraryId: source.libraryId);
+      var cursor = '';
+      while (true) {
+        final assets = await db
+            .customSelect(
+              '''SELECT item_id,relative_path FROM item_assets
+          WHERE source_id=? AND item_id>? ORDER BY item_id LIMIT 200''',
+              variables: [Variable(source.id), Variable(cursor)],
+            )
+            .get();
+        if (assets.isEmpty) break;
+        for (final asset in assets) {
+          final path = p.normalize(
+            p.join(normalized, asset.read<String>('relative_path')),
+          );
+          if (!p.isWithin(normalized, path)) {
+            throw const FormatException('Asset is outside the relinked source');
+          }
+          await db.customStatement(
+            'UPDATE items SET file_path=?, unavailable=1 WHERE id=? AND library_id=?',
+            [path, asset.read<String>('item_id'), source.libraryId],
+          );
+        }
+        cursor = assets.last.read<String>('item_id');
       }
       await db.customStatement(
-        'UPDATE library_sources SET root_path = ?, unavailable = 0, updated_at = ? WHERE id = ?',
+        'UPDATE library_sources SET root_path = ?, unavailable = 1, updated_at = ? WHERE id = ?',
         [normalized, DateTime.now().millisecondsSinceEpoch, source.id],
       );
       if (source.namespace.isEmpty)
@@ -304,8 +332,13 @@ class MediaCatalogRepository {
     LibrarySource source,
     bool unavailable,
   ) => db.customStatement(
-    'UPDATE library_sources SET unavailable = ?, updated_at = ? WHERE id = ?',
-    [unavailable ? 1 : 0, DateTime.now().millisecondsSinceEpoch, source.id],
+    'UPDATE library_sources SET unavailable = ?, updated_at = ? WHERE id = ? AND root_path = ?',
+    [
+      unavailable ? 1 : 0,
+      DateTime.now().millisecondsSinceEpoch,
+      source.id,
+      source.root,
+    ],
   );
   Future<Map<String, dynamic>> metadata(Item item) async =>
       CatalogIdentityStore(

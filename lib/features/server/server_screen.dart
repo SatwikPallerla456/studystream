@@ -20,7 +20,6 @@ import '../../shared/widgets/study_ui.dart';
 import '../../shared/widgets/tangerine_controls.dart';
 import 'library_grants_screen.dart';
 import '../library/library_setup_sheet.dart';
-import '../../domain/catalog/media_catalog_repository.dart';
 
 class ServerScreen extends ConsumerStatefulWidget {
   const ServerScreen({super.key});
@@ -90,11 +89,13 @@ class _ServerScreenState extends ConsumerState<ServerScreen> {
     final setup = await showLibrarySetup(context, p.basename(path));
     if (setup == null || !mounted) return;
     final token = _scanToken = ScanCancellationToken();
-    final result = await ref
+    await ref
         .read(libraryIndexerProvider)
         .scanRootFolder(
           rootFolderPath: path,
           title: setup.name,
+          initialKind: setup.kind,
+          verifyContents: true,
           cancellationToken: token,
           onProgress: (progress) {
             if (mounted) {
@@ -105,9 +106,6 @@ class _ServerScreenState extends ConsumerState<ServerScreen> {
             }
           },
         );
-    await MediaCatalogRepository(
-      ref.read(appDatabaseProvider),
-    ).setLibraryKind(result.libraryId, setup.kind);
     _scanToken = null;
   });
 

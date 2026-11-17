@@ -163,9 +163,9 @@ class SyncChangeJournal {
           : 'library_id';
       final rows = await db
           .customSelect(
-            'SELECT $key AS id FROM $kind WHERE $library IN (${libraries.map((_) => '?').join(',')}) AND $key>? ORDER BY $key LIMIT ?',
+            'SELECT $key AS id FROM $kind WHERE $library IN (SELECT value FROM json_each(?)) AND $key>? ORDER BY $key LIMIT ?',
             variables: [
-              ...libraries.map(Variable.new),
+              Variable(jsonEncode(libraries.toList())),
               Variable(after),
               Variable(limit - events.length + 1),
             ],
@@ -256,10 +256,10 @@ class SyncChangeJournal {
       };
     final rows = await db
         .customSelect(
-          'SELECT sequence,library_id,entity_kind,entity_id,deleted FROM sync_change_journal WHERE sequence>? AND library_id IN (${libraries.map((_) => '?').join(',')}) ORDER BY sequence LIMIT ?',
+          'SELECT sequence,library_id,entity_kind,entity_id,deleted FROM sync_change_journal WHERE sequence>? AND library_id IN (SELECT value FROM json_each(?)) ORDER BY sequence LIMIT ?',
           variables: [
             Variable(since),
-            ...libraries.map(Variable.new),
+            Variable(jsonEncode(libraries.toList())),
             Variable(limit + 1),
           ],
         )

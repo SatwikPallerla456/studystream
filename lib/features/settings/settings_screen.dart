@@ -132,10 +132,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       if (mounted && path != null) {
         _message('Backup exported successfully', success: true);
       }
-    } catch (_) {
+    } catch (error) {
       if (mounted) {
         _message(
-          'The backup could not be exported. Check the destination and try again.',
+          error is FormatException
+              ? error.message
+              : 'The backup could not be exported. Check the destination and try again.',
           error: true,
         );
       }

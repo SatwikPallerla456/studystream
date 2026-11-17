@@ -7,6 +7,7 @@ debversion="$version"
 if [[ "$version" == *-* ]]; then debversion="${version%%-*}~${version#*-}"; fi
 bundle=build/linux/x64/release/bundle
 [[ -x "$bundle/study_stream" ]] || { echo 'Linux release bundle missing' >&2; exit 1; }
+python3 scripts/check-release-bundle.py "$bundle"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/opt/tangerine" "$stage/usr/bin" "$stage/usr/share/applications" "$stage/usr/share/icons/hicolor/256x256/apps" "$stage/DEBIAN" dist

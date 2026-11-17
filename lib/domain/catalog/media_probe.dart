@@ -9,10 +9,14 @@ import '../../data/reader/book_page_source.dart';
 /// A separate, paused, local-file-only engine. Never shares the user's player.
 abstract final class MediaProbe {
   static final _recent = <String, Future<Map<String, dynamic>>>{};
+  static String _key(Item item) =>
+      '${item.id}:${item.filePath}:${item.fingerprint}:${item.fileSize}:${item.modifiedAt}';
+  static void invalidate(Item item) => _recent.remove(_key(item));
+  static void clear() => _recent.clear();
+
   static Future<Map<String, dynamic>> read(Item item) {
     if (item.fileSize == null || item.modifiedAt == null) return _read(item);
-    final key =
-        '${item.id}:${item.filePath}:${item.fingerprint}:${item.fileSize}:${item.modifiedAt}';
+    final key = _key(item);
     if (_recent[key] case final Future<Map<String, dynamic>> cached)
       return cached;
     final work = _read(item);
@@ -22,9 +26,14 @@ abstract final class MediaProbe {
     }
     unawaited(
       work.then<void>(
-        (_) {},
+        (payload) {
+          if (payload['analysisState'] != 'complete' &&
+              identical(_recent[key], work)) {
+            _recent.remove(key);
+          }
+        },
         onError: (Object _, StackTrace __) {
-          _recent.remove(key);
+          if (identical(_recent[key], work)) _recent.remove(key);
         },
       ),
     );

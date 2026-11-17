@@ -58,11 +58,24 @@ class Plugin : public flutter::Plugin {
      if(entry.second.empty())continue;std::istringstream stream(entry.second);std::string part;std::vector<std::string> parts;
      while(std::getline(stream,part,'+')){part.erase(std::remove_if(part.begin(),part.end(),[](unsigned char c){return std::isspace(c);}),part.end());std::transform(part.begin(),part.end(),part.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});parts.push_back(part);}
      if(parts.empty())continue;auto key=parts.back();parts.pop_back();UINT mods=MOD_NOREPEAT,vk=0;
-     for(const auto& modifier:parts){if(modifier=="control"||modifier=="ctrl")mods|=MOD_CONTROL;else if(modifier=="alt"||modifier=="option")mods|=MOD_ALT;else if(modifier=="shift")mods|=MOD_SHIFT;else if(modifier=="command"||modifier=="cmd"||modifier=="meta")mods|=MOD_WIN;}
+     bool valid = true;
+     for (const auto& modifier : parts) {
+       if (modifier == "control" || modifier == "ctrl" || modifier == u8"\u2303")
+         mods |= MOD_CONTROL;
+       else if (modifier == "alt" || modifier == "option" || modifier == u8"\u2325")
+         mods |= MOD_ALT;
+       else if (modifier == "shift" || modifier == u8"\u21e7")
+         mods |= MOD_SHIFT;
+       else if (modifier == "command" || modifier == "cmd" || modifier == "meta" ||
+                modifier == u8"\u2318")
+         mods |= MOD_WIN;
+       else
+         valid = false;
+     }
      const std::map<std::string,UINT> keys={{"space",VK_SPACE},{"left",VK_LEFT},{"right",VK_RIGHT},{"up",VK_UP},{"down",VK_DOWN},{"escape",VK_ESCAPE},{"return",VK_RETURN},{"tab",VK_TAB}};
      if(key.size()==1&&std::isalnum(static_cast<unsigned char>(key[0])))vk=static_cast<UINT>(std::toupper(static_cast<unsigned char>(key[0])));else if(keys.count(key))vk=keys.at(key);
      int identity=static_cast<int>(global_actions_.size())+1;
-     if(!vk||(mods&~MOD_NOREPEAT)==0||!RegisterHotKey(Window(),identity,mods,vk)){shortcut_errors_.push_back("Global shortcut unavailable: "+entry.second);continue;}
+     if(!valid||!vk||(mods&~MOD_NOREPEAT)==0||!RegisterHotKey(Window(),identity,mods,vk)){shortcut_errors_.push_back("Global shortcut unavailable: "+entry.second);continue;}
      global_actions_[identity]=entry.first;
    }
  }
@@ -93,7 +106,9 @@ class Plugin : public flutter::Plugin {
    const auto resize=preferences_["resizeVideo"];
    if(!fullscreen_ && (resize=="Always" || (resize=="On first video"&&!resized_)) && !preferences_["videoWidth"].empty() && !preferences_["videoHeight"].empty()) {
      double w=std::stod(preferences_["videoWidth"]),h=std::stod(preferences_["videoHeight"]);
-     if(std::isfinite(w)&&std::isfinite(h)&&w>0&&h>0) {MONITORINFO monitor{sizeof(MONITORINFO)};GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&monitor);double scale=std::min({1.,(monitor.rcWork.right-monitor.rcWork.left)*.85/w,(monitor.rcWork.bottom-monitor.rcWork.top)*.85/(h+140)});RECT size{0,0,static_cast<LONG>(std::max(480.,w*scale)),static_cast<LONG>(std::max(300.,h*scale+140))};AdjustWindowRectEx(&size,GetWindowLongPtrW(window,GWL_STYLE),FALSE,GetWindowLongPtrW(window,GWL_EXSTYLE));SetWindowPos(window,nullptr,0,0,size.right-size.left,size.bottom-size.top,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);resized_=true;}
+     if(std::isfinite(w)&&std::isfinite(h)&&w>0&&h>0) {MONITORINFO monitor{sizeof(MONITORINFO)};GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&monitor);double scale=std::min({1.,(monitor.rcWork.right-monitor.rcWork.left)*.85/w,(monitor.rcWork.bottom-monitor.rcWork.top)*.85/(h+140)});RECT size{0,0,static_cast<LONG>(std::max(480.,w*scale)),static_cast<LONG>(std::max(300.,h*scale+140))};AdjustWindowRectEx(
+       &size, static_cast<DWORD>(GetWindowLongPtrW(window, GWL_STYLE)),
+       FALSE, static_cast<DWORD>(GetWindowLongPtrW(window, GWL_EXSTYLE)));SetWindowPos(window,nullptr,0,0,size.right-size.left,size.bottom-size.top,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);resized_=true;}
    }
    SetWindowTextW(window,Wide(preferences_["filenameTitle"]=="false"?"Tangerine":preferences_["windowTitle"]).c_str());
    double opacity=preferences_["opacity"].empty()?1:std::stod(preferences_["opacity"]);opacity=std::clamp(opacity,.1,1.);
@@ -140,7 +155,13 @@ class Plugin : public flutter::Plugin {
        auto texture_registrar=registrar_->texture_registrar();auto tid=entry->texture_id;
        entry->core.frame_ready=[texture_registrar,tid]{texture_registrar->MarkTextureFrameAvailable(tid);};
        const auto id=++serial_;entries_[id]=entry;active_player_=id;
-       global_bindings_.clear();for(const auto& entry:args)if(entry.first.rfind("globalShortcuts.",0)==0)global_bindings_[entry.first.substr(16)]=entry.second;ActivateGlobals();
+       global_bindings_.clear();
+       for (const auto& setting : args) {
+         if (setting.first.rfind("globalShortcuts.", 0) == 0) {
+           global_bindings_[setting.first.substr(16)] = setting.second;
+         }
+       }
+       ActivateGlobals();
        result->Success(Value(Map{{Value("id"),Value(id)},{Value("textureId"),Value(tid)},{Value("capabilities"),Value(Capabilities())}}));return;
      }
      auto id=std::stoll(args.at("id"));auto it=entries_.find(id);

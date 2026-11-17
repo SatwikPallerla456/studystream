@@ -13,6 +13,7 @@ import '../../core/constants/supported_extensions.dart';
 import '../../core/utils/display_utils.dart';
 import '../../data/db/app_database.dart';
 import '../../data/indexer/library_indexer.dart';
+import '../../data/indexer/library_source_store.dart';
 import '../../data/platform/folder_access.dart';
 import '../../shared/widgets/item_artwork.dart';
 import '../../data/providers/app_providers.dart';
@@ -23,8 +24,11 @@ import '../../shared/widgets/study_ui.dart';
 import '../../shared/widgets/tangerine_controls.dart';
 import '../../shared/widgets/study_motion.dart';
 import '../../domain/catalog/media_catalog_repository.dart';
+import '../../domain/catalog/catalog_identity_store.dart';
+import '../../domain/catalog/library_processing.dart';
 import 'typed_library_screen.dart';
 import 'collections_screen.dart';
+import 'library_scan_dialog.dart';
 
 enum _LessonFilter { all, inProgress, completed, missing }
 
@@ -107,42 +111,17 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
       if (mounted) _message('Remote library refreshed');
       return;
     }
-    if (library.rootFolderPath.startsWith('import:')) {
-      _message(
-        'This collection contains individually imported files. Relink missing files individually; folder refresh requires linked source folders.',
-      );
-      return;
-    }
-    var root = library.rootFolderPath;
-    if (!await Directory(root).exists()) {
-      final selected = await FilePicker.platform.getDirectoryPath(
-        dialogTitle: 'Locate the moved library folder',
-      );
-      if (selected == null || !mounted) return;
-      await FolderAccess.retain(selected);
-      root = selected;
-    }
-    if (!mounted) return;
     setState(() => _rescanning = true);
     try {
-      final result = await ref
-          .read(libraryIndexerProvider)
-          .scanRootFolder(
-            rootFolderPath: root,
-            title: library.title,
-            existingLibraryId: library.id,
-          );
+      final catalog = MediaCatalogRepository(ref.read(appDatabaseProvider));
+      final sources = await catalog.sources(library.id);
       if (!mounted) return;
-      _message(
-        result.missingItems == 0
-            ? '${result.importedItems} lessons refreshed'
-            : '${result.importedItems} lessons refreshed · ${result.missingItems} need relinking',
-      );
-      await _load();
-    } catch (_) {
-      if (mounted) {
-        _message('The library could not be rescanned. Check folder access.');
+      if (sources.isEmpty) {
+        _message('Add a source folder in Library settings to scan for media.');
+        return;
       }
+      await showLibraryScan(context, libraryId: library.id);
+      if (mounted) await _load();
     } finally {
       if (mounted) setState(() => _rescanning = false);
     }
@@ -331,7 +310,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
       withData: false,
     );
     final path = picked?.files.single.path;
-    if (path == null) return;
+    if (path == null || !mounted) return;
     if (!isSupportedImportFile(path) ||
         inferItemType(path).name != item.itemType) {
       if (mounted) _message('Choose a supported file of the same lesson type.');
@@ -341,40 +320,102 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     try {
       final library = _library;
       if (library == null) return;
-      final importedFiles = library.rootFolderPath.startsWith('import:');
-      final canonicalRoot = importedFiles
-          ? null
-          : await Directory(library.rootFolderPath).resolveSymbolicLinks();
-      final canonicalFile = await file.resolveSymbolicLinks();
-      if (canonicalRoot != null &&
-          canonicalFile != canonicalRoot &&
-          !canonicalFile.startsWith(
-            '$canonicalRoot${Platform.pathSeparator}',
-          )) {
-        _message('Choose a file inside this library folder.');
-        return;
+      final database = ref.read(appDatabaseProvider);
+      final catalog = MediaCatalogRepository(database);
+      final binding = await database
+          .customSelect(
+            'SELECT source_id FROM item_assets WHERE item_id=?',
+            variables: [drift.Variable(item.id)],
+          )
+          .getSingleOrNull();
+      final sources = await catalog.sources(library.id);
+      final owner =
+          binding?.read<String>('source_id') ?? 'legacy:${library.id}';
+      final source = sources
+          .where((candidate) => candidate.id == owner)
+          .firstOrNull;
+      final importedFile =
+          binding == null && library.rootFolderPath.startsWith('import:');
+      if (source == null && !importedFile) {
+        throw const FormatException(
+          'Relink the source folder in Library settings first.',
+        );
       }
-      if (importedFiles) await FolderAccess.retain(path);
+      final canonicalFile = await file.resolveSymbolicLinks();
+      var physicalPath = canonicalFile, relativePath = canonicalFile;
+      String? sourceRelative;
+      if (source != null) {
+        final canonicalRoot = await Directory(
+          source.root,
+        ).resolveSymbolicLinks();
+        if (!p.isWithin(canonicalRoot, canonicalFile)) {
+          throw const FormatException(
+            'Choose a file inside this lesson’s source folder.',
+          );
+        }
+        sourceRelative = p.relative(canonicalFile, from: canonicalRoot);
+        physicalPath = p.join(source.root, sourceRelative);
+        relativePath = p.join(source.namespace, sourceRelative);
+      } else {
+        await FolderAccess.retain(path);
+      }
       final stat = await file.stat();
       final fingerprint = await fingerprintFile(file);
-      await ref
-          .read(appDatabaseProvider)
-          .relinkItem(
-            itemId: item.id,
-            filePath: path,
-            filename: p.basename(path),
-            relativePath: importedFiles
-                ? canonicalFile
-                : p.relative(path, from: library.rootFolderPath),
-            modifiedAt: stat.modified.millisecondsSinceEpoch,
-            fileSize: stat.size,
-            fingerprint: fingerprint,
+      await database.transaction(() async {
+        final current = await database.getItemById(item.id);
+        if (current == null ||
+            current.filePath != item.filePath ||
+            current.fingerprint != item.fingerprint ||
+            source != null &&
+                !(await catalog.sources(library.id)).any(
+                  (candidate) =>
+                      candidate.id == source.id &&
+                      candidate.root == source.root,
+                )) {
+          throw const FormatException(
+            'The lesson or its source changed. Open the library again.',
           );
+        }
+        final occupied = await database
+            .customSelect(
+              'SELECT 1 FROM items WHERE library_id=? AND relative_path=? AND id<>? AND unavailable=0 LIMIT 1',
+              variables: [
+                drift.Variable(item.libraryId),
+                drift.Variable(relativePath),
+                drift.Variable(item.id),
+              ],
+            )
+            .getSingleOrNull();
+        if (occupied != null) {
+          throw const FormatException(
+            'This file already belongs to another lesson.',
+          );
+        }
+        final sourceStore = LibrarySourceStore(database);
+        if (source != null) await sourceStore.invalidateScans(source.id);
+        await database.relinkItem(
+          itemId: item.id,
+          filePath: physicalPath,
+          filename: p.basename(physicalPath),
+          relativePath: relativePath,
+          modifiedAt: stat.modified.millisecondsSinceEpoch,
+          fileSize: stat.size,
+          fingerprint: fingerprint,
+        );
+        final updated = (await database.getItemById(item.id))!;
+        if (source != null) {
+          await sourceStore.bind(updated, source.id, sourceRelative!);
+        }
+        await CatalogIdentityStore(database).reindex(updated);
+        await LibraryProcessingStore(database).enqueue(updated);
+      });
       if (mounted) _message('Lesson relinked. Progress was preserved.');
-    } catch (_) {
+    } catch (error) {
       if (mounted) {
         _message(
-          'This file could not be relinked. Check access and try again.',
+          error is FormatException
+              ? error.message
+              : 'This file could not be relinked. Check access and try again.',
         );
       }
     }
@@ -454,7 +495,8 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
         showHome: true,
         onBack: () => context.go('/'),
         actions: [
-          LibraryProcessingButton(libraryId: library.id),
+          if (!library.rootFolderPath.startsWith('remote:'))
+            LibraryProcessingButton(libraryId: library.id),
           IconButton(
             tooltip: 'Collections and albums',
             icon: const Icon(Icons.collections_bookmark_outlined),
@@ -464,14 +506,15 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
               ),
             ),
           ),
-          IconButton(
-            tooltip: 'Library type and sources',
-            icon: const Icon(Icons.folder_open_outlined),
-            onPressed: () async {
-              await context.push('/library/${library.id}/sources');
-              if (mounted) await _load();
-            },
-          ),
+          if (!library.rootFolderPath.startsWith('remote:'))
+            IconButton(
+              tooltip: 'Library type and sources',
+              icon: const Icon(Icons.folder_open_outlined),
+              onPressed: () async {
+                await context.push('/library/${library.id}/sources');
+                if (mounted) await _load();
+              },
+            ),
         ],
       ),
       body: StreamBuilder<List<SectionProgressEntry>>(

@@ -126,12 +126,15 @@ class _TypedLibraryState extends ConsumerState<TypedLibraryScreen> {
     });
   }
 
-  void _reload({String? field, bool changeField = false}) => setState(() {
-    if (changeField) _field = field;
-    _after = null;
-    _history.clear();
-    _page = _load();
-  });
+  void _reload({String? field, bool changeField = false, bool reset = true}) =>
+      setState(() {
+        if (changeField) _field = field;
+        if (reset) {
+          _after = null;
+          _history.clear();
+        }
+        _page = _load();
+      });
 
   Future<void> _drill(String value) async {
     final next = switch (_field) {
@@ -150,12 +153,12 @@ class _TypedLibraryState extends ConsumerState<TypedLibraryScreen> {
         ),
       ),
     );
-    if (mounted) _reload();
+    if (mounted) _reload(reset: false);
   }
 
   Future<void> _details(Item item) async {
     await context.push('/details/${Uri.encodeComponent(item.id)}');
-    if (mounted) _reload();
+    if (mounted) _reload(reset: false);
   }
 
   String _groupTitle(String value) => switch (_field) {
@@ -180,6 +183,7 @@ class _TypedLibraryState extends ConsumerState<TypedLibraryScreen> {
     'month' => Icons.photo_library_outlined,
     _ => Icons.collections_bookmark_outlined,
   };
+  bool get _mirrored => widget.library.rootFolderPath.startsWith('remote:');
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -207,22 +211,37 @@ class _TypedLibraryState extends ConsumerState<TypedLibraryScreen> {
             ),
           ),
         ),
-        IconButton(
-          tooltip: 'Library type and sources',
-          icon: const Icon(Icons.folder_outlined),
-          onPressed: () async {
-            await context.push('/library/${widget.library.id}/sources');
-            widget.onChanged?.call();
-            if (mounted) _reload();
-          },
-        ),
+        if (!_mirrored)
+          IconButton(
+            tooltip: 'Library type and sources',
+            icon: const Icon(Icons.folder_outlined),
+            onPressed: () async {
+              await context.push('/library/${widget.library.id}/sources');
+              widget.onChanged?.call();
+              if (mounted) _reload();
+            },
+          ),
       ],
     ),
     body: StudyPage(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (widget.filters.isEmpty) ...[
+          if (widget.filters.isEmpty && _mirrored) ...[
+            TextButton.icon(
+              icon: const Icon(Icons.sync),
+              label: const Text('Refresh from host'),
+              onPressed: () async {
+                await ref.read(lanSyncClientProvider).sync();
+                if (mounted) {
+                  widget.onChanged?.call();
+                  _reload(reset: false);
+                }
+              },
+            ),
+            const SizedBox(height: 20),
+          ],
+          if (widget.filters.isEmpty && !_mirrored) ...[
             TangerineActionGroup(
               title: 'Library tools',
               icon: Icons.tune_rounded,

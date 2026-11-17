@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:drift/drift.dart' as drift;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -34,6 +35,7 @@ class _Details {
     this.reading, {
     required this.experience,
     this.tags = const [],
+    this.retainedStudy = false,
     this.multipart = false,
     this.partsResume = false,
     this.partsComplete = false,
@@ -44,6 +46,7 @@ class _Details {
   final Map<String, dynamic> metadata;
   final bool favorite;
   final List<String> tags;
+  final bool retainedStudy;
   final PlaybackProgressData? playback;
   final ReadingProgressData? reading;
   final MediaExperience experience;
@@ -111,6 +114,20 @@ class _MediaDetailsScreenState extends ConsumerState<MediaDetailsScreen> {
     );
     final organization =
         (await catalog.record('organization:${item.id}'))?.data ?? {};
+    final experience = MediaExperience(
+      await catalog.libraryKind(item.libraryId),
+      item.itemType,
+    );
+    final retainedStudy =
+        !experience.notes &&
+        await db
+                .customSelect(
+                  '''SELECT 1 WHERE EXISTS(SELECT 1 FROM notes WHERE item_id=? AND deleted=0)
+      OR EXISTS(SELECT 1 FROM bookmarks WHERE item_id=? AND deleted=0)''',
+                  variables: [drift.Variable(item.id), drift.Variable(item.id)],
+                )
+                .getSingleOrNull() !=
+            null;
     return _Details(
       item,
       await db.getLibraryById(item.libraryId),
@@ -119,10 +136,8 @@ class _MediaDetailsScreenState extends ConsumerState<MediaDetailsScreen> {
       await db.getPlaybackByItemId(item.id),
       await db.getReadingByItemId(item.id),
       tags: List<String>.from(organization['tags'] as List? ?? const []),
-      experience: MediaExperience(
-        await catalog.libraryKind(item.libraryId),
-        item.itemType,
-      ),
+      experience: experience,
+      retainedStudy: retainedStudy,
       multipart: parts.isNotEmpty,
       partsResume: histories.any(
         (progress) =>
@@ -332,7 +347,7 @@ class _MediaDetailsScreenState extends ConsumerState<MediaDetailsScreen> {
                                   : MediaVisuals.action(item),
                             ),
                           ),
-                          if (details.experience.notes)
+                          if (details.experience.notes || details.retainedStudy)
                             TextButton.icon(
                               onPressed: () => showLessonToolsSheet(
                                 context: context,

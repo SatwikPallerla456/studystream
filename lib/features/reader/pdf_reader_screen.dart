@@ -17,9 +17,9 @@ import '../../core/theme/app_theme.dart';
 import '../../core/utils/display_utils.dart';
 import '../../data/db/app_database.dart';
 import '../../data/reader/reader_image_analysis.dart';
+import '../../data/reader/reader_download.dart';
 import '../../data/reader/reader_thumbnail_store.dart';
 import '../../data/providers/app_providers.dart';
-import '../../data/sync/lan_sync_client.dart';
 import '../../domain/services/progress_writer.dart';
 import '../../domain/reader/reader_contract.dart';
 import '../../domain/reader/reader_study_destination.dart';
@@ -78,10 +78,13 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen>
   int _selectionGeneration = 0;
   PdfTextSearcher? _searcher;
   Timer? _saveTimer;
-  String? _filePath;
-  RemoteMediaSource? _remoteSource;
+  PdfDocument? _document;
+  PdfDocumentRef? _documentRef;
+  ReaderDownload? _download;
+  final _openCancellation = ReaderCancellation();
+  Future<void>? _opening;
   bool _restoring = true;
-  double _savedZoom = 1;
+  double? _savedZoom;
   double _savedOffset = 0;
   String? _error;
   int _currentPage = 1;
@@ -100,10 +103,18 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen>
     WidgetsBinding.instance.addObserver(this);
     _database = ref.read(appDatabaseProvider);
     _controller.addListener(_viewChanged);
-    _load();
+    _open();
+  }
+
+  void _open() {
+    if (_opening != null || _openCancellation.cancelled) return;
+    _opening = _load().whenComplete(() => _opening = null);
   }
 
   Future<void> _load() async {
+    ReaderDownload? download;
+    PdfDocument? opened;
+    String? failure;
     try {
       final item = await _database.getItemById(widget.itemId);
       if (item == null) throw StateError('This document no longer exists.');
@@ -115,11 +126,18 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen>
           'This PDF is missing. Rescan or relink it from the library.',
         );
       }
+      _openCancellation.check();
+      var path = item.filePath;
       if (remote) {
-        _remoteSource = await ref.read(lanSyncClientProvider).sourceFor(item);
+        final source = await ref.read(lanSyncClientProvider).sourceFor(item);
+        download = await ReaderDownload.open(source, _openCancellation);
+        path = download.file.path;
       }
+      _openCancellation.check();
+      final document = opened = await PdfDocument.openFile(path);
+      _openCancellation.check();
+      if (document.pages.isEmpty) throw StateError('The PDF has no pages.');
       _revision = await CatalogIdentityStore(_database).contentRevision(item);
-      _thumbnails = ReaderThumbnailStore('${item.id}:$_revision');
       _session = ReaderSessionStore(_database, item);
       final settings = await _session!.settings();
       _readerOptions = settings;
@@ -132,18 +150,28 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen>
           ? restored
           : null;
       final saved = await _database.getReadingByItemId(item.id);
+      _openCancellation.check();
       final preferences = await ref
           .read(appPreferencesRepositoryProvider)
           .load();
       _currentPage =
           widget.initialPage ?? _locator?.page ?? saved?.resumePage ?? 1;
-      _savedZoom = _locator?.zoom ?? saved?.zoom ?? 1;
-      _savedOffset = widget.initialPage == null
-          ? saved?.resumeScrollOffset ?? 0
-          : 0;
-      if (!mounted) return;
+      final restoreLegacy = widget.initialPage == null && restored == null;
+      _savedZoom = restoreLegacy ? saved?.zoom : null;
+      _savedOffset = restoreLegacy ? saved?.resumeScrollOffset ?? 0 : 0;
+      _openCancellation.check();
+      _currentPage = _currentPage.clamp(1, document.pages.length);
       _visitedPages.add(_currentPage);
-      _filePath = item.filePath;
+      _thumbnails = ReaderThumbnailStore('${item.id}:$_revision');
+      _documentRef = PdfDocumentRefByLoader(
+        (_) async => document,
+        key: PdfDocumentRefKey('reader:${item.id}', [Object()]),
+        autoDispose: false,
+      );
+      _document = document;
+      _download = download;
+      opened = null;
+      download = null;
       _writer =
           ReadingProgressWriter(
               initialContext: _session!.progressContext,
@@ -159,15 +187,30 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen>
       if (widget.initialPage != null || widget.initialStudyAnchor != null)
         _writer?.markPositionIntent();
       if (mounted) setState(() {});
+    } on ReaderCancelled {
+      return;
     } catch (error) {
-      if (!mounted) return;
       final message = error.toString().toLowerCase();
-      setState(
-        () => _error =
-            message.contains('missing') || message.contains('no longer exists')
-            ? 'The PDF file is missing or has moved. Relink it from the library to keep your saved reading progress.'
-            : 'Tangerine could not open this PDF. The file may be damaged, inaccessible, or unsupported.',
-      );
+      failure =
+          message.contains('missing') || message.contains('no longer exists')
+          ? 'The PDF file is missing or has moved. Relink it from the library to keep your saved reading progress.'
+          : 'Tangerine could not open this PDF. The file may be damaged, inaccessible, or unsupported.';
+    } finally {
+      await _closeDocument(opened, download);
+    }
+    if (mounted && !_openCancellation.cancelled && failure != null) {
+      setState(() => _error = failure);
+    }
+  }
+
+  Future<void> _closeDocument(
+    PdfDocument? document,
+    ReaderDownload? download,
+  ) async {
+    try {
+      await document?.dispose();
+    } finally {
+      await download?.dispose();
     }
   }
 
@@ -186,19 +229,21 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen>
       _currentPage = _currentPage.clamp(1, _totalPages);
       await controller.goToPage(
         pageNumber: _currentPage,
+        anchor: _fitMode == 'fitWidth' ? PdfPageAnchor.top : PdfPageAnchor.all,
         duration: Duration.zero,
       );
       if (!mounted) return;
       final locator = widget.initialPage == null ? _locator : null;
       if (locator != null) {
         await _restoreLocator(locator);
-      } else {
+      } else if (_savedZoom case final double zoom
+          when zoom.isFinite && zoom > 0) {
         await controller.goToPosition(
           documentOffset: Offset(
             controller.visibleRect.left,
             _savedOffset > 0 ? _savedOffset : controller.visibleRect.top,
           ),
-          zoom: _savedZoom,
+          zoom: zoom,
           duration: Duration.zero,
         );
       }
@@ -476,15 +521,17 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen>
       }
       return PdfPageLayout(pageLayouts: rects, documentSize: Size(width, y));
     }
-    final cellWidth = _viewport.width, cellHeight = _viewport.height;
+    final cellWidth = math.max(1.0, _viewport.width);
+    final cellHeight = math.max(1.0, _viewport.height);
+    final inset = math.min(margin, math.min(cellWidth, cellHeight) / 8);
     for (var index = 0; index < _presentation!.cells.length; index++) {
       final cell = _presentation!.cells[index],
-          slotWidth = (cellWidth - margin * 2) / cell.length;
+          slotWidth = (cellWidth - inset * 2) / cell.length;
       for (var slot = 0; slot < cell.length; slot++) {
         final page = pages[cell[slot] - 1];
         final scale = math.min(
-          (slotWidth - margin) / page.width,
-          (cellHeight - margin * 2) / page.height,
+          (slotWidth - inset) / page.width,
+          (cellHeight - inset * 2) / page.height,
         );
         final width = page.width * scale, height = page.height * scale;
         final visual = _rtl ? cell.length - 1 - slot : slot;
@@ -493,7 +540,7 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen>
             : index;
         rects[page.pageNumber - 1] = Rect.fromLTWH(
           cellIndex * cellWidth +
-              margin +
+              inset +
               visual * slotWidth +
               (slotWidth - width) / 2,
           (cellHeight - height) / 2,
@@ -705,6 +752,10 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen>
   Future<void> _back() async {
     await _saveProgress();
     if (!mounted) return;
+    if (context.canPop()) {
+      context.pop();
+      return;
+    }
     final libraryId = _item?.libraryId;
     context.go(libraryId == null ? '/' : '/library/$libraryId');
   }
@@ -954,7 +1005,18 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen>
     _saveTimer?.cancel();
     _sampleLease?.release();
     _sampleJobs.dispose();
+    _openCancellation.cancel();
     _thumbnails?.dispose();
+    unawaited(
+      () async {
+        try {
+          await _opening;
+        } finally {
+          await _sampleJobs.settled;
+          await _closeDocument(_document, _download);
+        }
+      }().catchError((Object _) {}),
+    );
     _controller.removeListener(_viewChanged);
     _searcher?.removeListener(_searchChanged);
     _searcher?.dispose();
@@ -1278,9 +1340,9 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen>
             child: CallbackShortcuts(
               bindings: {
                 const SingleActivator(LogicalKeyboardKey.arrowLeft): () =>
-                    _advanceCell(_rtl),
+                    _advanceCell(_rtl && _layoutMode != 'vertical'),
                 const SingleActivator(LogicalKeyboardKey.arrowRight): () =>
-                    _advanceCell(!_rtl),
+                    _advanceCell(!_rtl || _layoutMode == 'vertical'),
                 const SingleActivator(LogicalKeyboardKey.pageDown): () =>
                     _advanceCell(true),
                 const SingleActivator(LogicalKeyboardKey.pageUp): () =>
@@ -1303,7 +1365,7 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen>
             ),
         ],
       ),
-      bottomNavigationBar: !_focusMode && compact && _filePath != null
+      bottomNavigationBar: !_focusMode && compact && _documentRef != null
           ? _ReaderBottomBar(
               ready: _ready,
               currentPage: _currentPage,
@@ -1326,16 +1388,25 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen>
           icon: Icons.picture_as_pdf_outlined,
           title: 'This PDF cannot be opened',
           message: _error!,
-          action: FilledButton.icon(
-            onPressed: _back,
-            icon: const Icon(Icons.arrow_back_rounded),
-            label: const Text('Back to library'),
-          ),
+          action: _documentRef == null
+              ? FilledButton.icon(
+                  onPressed: () {
+                    setState(() => _error = null);
+                    _open();
+                  },
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('Retry opening PDF'),
+                )
+              : FilledButton.icon(
+                  onPressed: _back,
+                  icon: const Icon(Icons.arrow_back_rounded),
+                  label: const Text('Back to library'),
+                ),
           tone: ContentStateTone.error,
         ),
       );
     }
-    if (_filePath == null) {
+    if (_documentRef == null) {
       return const _ReaderLoadingState();
     }
     return Column(
@@ -1350,7 +1421,8 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen>
                 _viewport = size;
                 if (_ready)
                   WidgetsBinding.instance.addPostFrameCallback((_) async {
-                    if (!mounted) return;
+                    if (!mounted || _viewport != size || !_controller.isReady)
+                      return;
                     _controller.invalidate();
                     if (anchor != null)
                       await _goToAnchor(anchor, intentional: false);
@@ -1379,12 +1451,7 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen>
                   ),
                   Positioned.fill(
                     child: PdfViewer(
-                      _remoteSource == null
-                          ? PdfDocumentRefFile(_filePath!)
-                          : PdfDocumentRefUri(
-                              _remoteSource!.uri,
-                              headers: _remoteSource!.headers,
-                            ),
+                      _documentRef!,
                       controller: _controller,
                       params: PdfViewerParams(
                         maxImageBytesCachedOnMemory: 64 * 1024 * 1024,

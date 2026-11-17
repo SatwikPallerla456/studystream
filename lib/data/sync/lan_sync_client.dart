@@ -72,6 +72,7 @@ class LanSyncClient {
   int _generation = 0;
   int _attempt = 0;
   Future<void>? _activeSync;
+  Future<void> _credentialTail = Future.value();
   HttpClient? _http;
 
   static Uri validateAddress(String raw) {
@@ -95,21 +96,25 @@ class LanSyncClient {
   Future<void> restore({bool synchronize = true}) async {
     final generation = _generation;
     try {
+      await _credentialTail;
       final value = await credentials.read();
-      if (value == null || _disposed || generation != _generation) return;
+      if (value == null || !_isCurrent(generation)) return;
       final data = jsonDecode(value) as Map<String, dynamic>;
-      _address = validateAddress(data['address'] as String);
-      _token = data['token'] as String;
+      final address = validateAddress(data['address'] as String);
+      final token = data['token'] as String;
       final lastSync = int.tryParse(
         await database.getSetting('sync.lastSuccess') ?? '',
       );
+      if (!_isCurrent(generation)) return;
+      _address = address;
+      _token = token;
       _state = SyncClientState(
-        address: _address.toString(),
+        address: address.toString(),
         lastSyncAt: lastSync,
       );
       if (synchronize) await sync();
     } catch (_) {
-      if (!_disposed && _address == null) {
+      if (_isCurrent(generation) && _address == null) {
         _emit(
           ConnectionPhase.error,
           'Saved pairing credentials could not be loaded. Pair this device again.',
@@ -129,13 +134,16 @@ class LanSyncClient {
         'Enter a device name and the six-digit pairing code.',
       );
     }
-    await disconnect(forget: false);
+    final disconnected = disconnect();
     final generation = _generation;
+    await disconnected;
+    if (!_isCurrent(generation)) return;
     _emit(ConnectionPhase.connecting);
     try {
       final response = await _request(
         uri,
         '/v1/pair',
+        generation: generation,
         body: {
           'code': code.trim(),
           'name': name.trim(),
@@ -148,9 +156,13 @@ class LanSyncClient {
       if (token is! String || token.isEmpty) {
         throw const FormatException('Invalid pairing response.');
       }
-      await credentials.write(
-        jsonEncode({'address': uri.toString(), 'token': token}),
-      );
+      await _updateCredentials(() async {
+        if (_isCurrent(generation)) {
+          await credentials.write(
+            jsonEncode({'address': uri.toString(), 'token': token}),
+          );
+        }
+      });
       if (_disposed || generation != _generation) return;
       _address = uri;
       _token = token;
@@ -173,7 +185,12 @@ class LanSyncClient {
     _timer?.cancel();
     _emit(_attempt > 0 ? ConnectionPhase.retrying : ConnectionPhase.connecting);
     try {
-      final health = await _request(address, '/v1/health', authenticate: false);
+      final health = await _request(
+        address,
+        '/v1/health',
+        generation: generation,
+        authenticate: false,
+      );
       _musicPeer = (health['capabilities'] as List? ?? []).contains(
         MusicSyncProjection.capability,
       );
@@ -181,23 +198,29 @@ class LanSyncClient {
         'catalog-bootstrap-v2',
       );
       if (modern) {
-        await _uploadChanges(address);
+        await _uploadChanges(address, generation);
         await _pullModern(address, generation);
       } else {
-        await _uploadChanges(address, legacy: true);
-        final snapshot = await _request(address, '/v1/snapshot');
+        await _uploadChanges(address, generation, legacy: true);
+        final snapshot = await _request(
+          address,
+          '/v1/snapshot',
+          generation: generation,
+        );
         if (_disposed || generation != _generation) return;
         await database.transaction(() async {
-          await _importCatalogue(snapshot);
-          await SyncSnapshotMerger(
-            database,
-          ).merge(snapshot, allowedLibraryIds: await _remoteLibraryIds());
+          await _importCatalogue(snapshot, address);
+          await SyncSnapshotMerger(database).merge(
+            snapshot,
+            allowedLibraryIds: await _remoteLibraryIds(address),
+          );
         });
       }
       if (_disposed || generation != _generation) return;
       _attempt = 0;
       final now = DateTime.now().millisecondsSinceEpoch;
       await database.setSetting('sync.lastSuccess', '$now');
+      if (!_isCurrent(generation)) return;
       _state = SyncClientState(
         phase: ConnectionPhase.connected,
         address: address.toString(),
@@ -222,17 +245,22 @@ class LanSyncClient {
   }
 
   String _cursorKey(Uri address) => 'sync.v2.${address.toString()}';
-  Future<Set<String>> _remoteLibraryIds() async =>
+  Future<Set<String>> _remoteLibraryIds(Uri address) async =>
       (await (database.select(database.libraries)..where(
-                (library) => library.rootFolderPath.equals('remote:$_address'),
+                (library) => library.rootFolderPath.equals('remote:$address'),
               ))
               .get())
           .map((library) => library.id)
           .toSet();
 
-  Future<void> _uploadChanges(Uri address, {bool legacy = false}) async {
+  Future<void> _uploadChanges(
+    Uri address,
+    int generation, {
+    bool legacy = false,
+  }) async {
     final journal = SyncChangeJournal(database),
-        libraries = await _remoteLibraryIds();
+        libraries = await _remoteLibraryIds(address);
+    _checkGeneration(generation);
     if (libraries.isEmpty) return;
     final ids = libraries.toList()..sort();
     final scope = jsonEncode({'libraries': ids, 'music': _musicPeer}),
@@ -243,6 +271,7 @@ class LanSyncClient {
     // Only bounded pages are resident. Acknowledgement precedes cursor advance;
     // failure replays the same semantic revisions without inventing new edits.
     Future<void> send(List events) async {
+      _checkGeneration(generation);
       var body = <String, dynamic>{
         'schemaVersion': 3,
         'protocolVersion': legacy ? 1 : 2,
@@ -251,7 +280,12 @@ class LanSyncClient {
       var bytes = 0, count = 0;
       Future<void> flush() async {
         if (count == 0) return;
-        await _request(address, '/v1/snapshot', body: body);
+        await _request(
+          address,
+          '/v1/snapshot',
+          generation: generation,
+          body: body,
+        );
         body = {
           'schemaVersion': 3,
           'protocolVersion': legacy ? 1 : 2,
@@ -310,8 +344,11 @@ class LanSyncClient {
         next = page['next'] as String?;
       } while (next != null);
       cursor = start;
-      await database.setSetting('$key.scope', scope);
-      await database.setSetting('$key.cursor', '$cursor');
+      await database.transaction(() async {
+        _checkGeneration(generation);
+        await database.setSetting('$key.scope', scope);
+        await database.setSetting('$key.cursor', '$cursor');
+      });
     }
     while (true) {
       final page = await journal.page(cursor!, libraries);
@@ -322,13 +359,14 @@ class LanSyncClient {
         );
       }
       await send(page['events'] as List);
+      _checkGeneration(generation);
       cursor = page['cursor'] as int;
       await database.setSetting('$key.cursor', '$cursor');
       if (page['hasMore'] != true) break;
     }
   }
 
-  Future<void> _applyEvents(List<dynamic> events) async {
+  Future<void> _applyEvents(List<dynamic> events, Uri address) async {
     if (events.length > 100)
       throw const FormatException('Too many sync events');
     final snapshot = <String, dynamic>{
@@ -378,8 +416,8 @@ class LanSyncClient {
       }
     }
     await database.transaction(() async {
-      await _importCatalogue(snapshot);
-      final allowed = await _remoteLibraryIds();
+      await _importCatalogue(snapshot, address);
+      final allowed = await _remoteLibraryIds(address);
       await SyncSnapshotMerger(
         database,
       ).merge(snapshot, allowedLibraryIds: allowed);
@@ -403,9 +441,15 @@ class LanSyncClient {
               [id],
             );
           case 'notes':
-            await database.deleteNoteSoft(id);
+            await database.deleteNoteSoft(
+              id,
+              libraryId: event['library_id'] as String,
+            );
           case 'bookmarks':
-            await database.deleteBookmarkSoft(id);
+            await database.deleteBookmarkSoft(
+              id,
+              libraryId: event['library_id'] as String,
+            );
           case 'media_parts':
           case 'media_extras':
             final table = event['entity_kind'] as String;
@@ -420,9 +464,9 @@ class LanSyncClient {
     });
   }
 
-  Future<void> _pruneScope(List<dynamic> ids) async {
+  Future<void> _pruneScope(List<dynamic> ids, Uri address) async {
     final allowed = ids.whereType<String>().toSet();
-    for (final id in await _remoteLibraryIds()) {
+    for (final id in await _remoteLibraryIds(address)) {
       if (allowed.contains(id)) continue;
       await database.customStatement(
         'UPDATE libraries SET unavailable=1 WHERE id=?',
@@ -459,6 +503,7 @@ class LanSyncClient {
             path: '/v2/changes',
             queryParameters: {'since': '$cursor', 'scope': scope!},
           ).toString(),
+          generation: generation,
         );
         if (_disposed || generation != _generation) return;
         if (page['resetRequired'] == true) {
@@ -467,15 +512,15 @@ class LanSyncClient {
             '${_cursorKey(address)}.uploadJournal.scope',
             '',
           );
-          await _uploadChanges(address);
+          await _uploadChanges(address, generation);
           break;
         }
         final next = page['cursor'];
         if (next is! int || next < cursor!)
           throw const FormatException('Invalid host change cursor');
         await database.transaction(() async {
-          await _applyEvents(page['events'] as List);
-          await _pruneScope(page['libraries'] as List);
+          await _applyEvents(page['events'] as List, address);
+          await _pruneScope(page['libraries'] as List, address);
           await database.setSetting('$key.cursor', '$next');
         });
         cursor = next;
@@ -493,6 +538,7 @@ class LanSyncClient {
           path: '/v2/bootstrap',
           queryParameters: {if (next != null) 'cursor': next},
         ).toString(),
+        generation: generation,
       );
       if (_disposed || generation != _generation) return;
       if (page['head'] is! int || page['scope'] is! String)
@@ -504,11 +550,12 @@ class LanSyncClient {
           'Library access changed during transfer. Sync again.',
         );
       libraries = page['libraries'] as List;
-      await _applyEvents(page['events'] as List);
+      await _applyEvents(page['events'] as List, address);
       next = page['next'] as String?;
     } while (next != null);
     await database.transaction(() async {
-      await _pruneScope(libraries);
+      _checkGeneration(generation);
+      await _pruneScope(libraries, address);
       await database.setSetting('$key.cursor', '$start');
       await database.setSetting('$key.scope', transferScope!);
     });
@@ -517,14 +564,17 @@ class LanSyncClient {
     await _pullModern(address, generation, resets: resets + 1);
   }
 
-  Future<void> _importCatalogue(Map<String, dynamic> snapshot) async {
+  Future<void> _importCatalogue(
+    Map<String, dynamic> snapshot,
+    Uri address,
+  ) async {
     final version = snapshot['schemaVersion'];
     if (version is! int || version < 1 || version > database.schemaVersion) {
       throw const FormatException(
         'This host uses an incompatible sync version.',
       );
     }
-    final hostKey = _address!.toString();
+    final hostKey = address.toString();
     final deviceId = await database.getDeviceId();
     await database.transaction(() async {
       for (final row
@@ -550,6 +600,11 @@ class LanSyncClient {
         final remote = Section.fromJson(row);
         final library = await database.getLibraryById(remote.libraryId);
         if (library?.rootFolderPath != 'remote:$hostKey') continue;
+        final existing = await (database.select(
+          database.sections,
+        )..where((section) => section.id.equals(remote.id))).getSingleOrNull();
+        if (existing != null && existing.libraryId != remote.libraryId)
+          continue;
         await database
             .into(database.sections)
             .insertOnConflictUpdate(
@@ -562,6 +617,8 @@ class LanSyncClient {
         final library = await database.getLibraryById(remote.libraryId);
         if (library?.rootFolderPath != 'remote:$hostKey') continue;
         final existing = await database.getItemById(remote.id);
+        if (existing != null && existing.libraryId != remote.libraryId)
+          continue;
         final metadata = existing == null
             ? remote
             : Item.fromJson(
@@ -613,14 +670,21 @@ class LanSyncClient {
   Future<Map<String, dynamic>> _request(
     Uri address,
     String path, {
+    required int generation,
     Map<String, Object?>? body,
     bool authenticate = true,
   }) async {
+    _checkGeneration(generation);
+    final token = _token;
+    if (authenticate && (token == null || _address != address)) {
+      throw const FormatException('The host connection changed.');
+    }
     final client = _http ??= HttpClient()
       ..connectionTimeout = const Duration(seconds: 8);
     final request = await client
         .openUrl(body == null ? 'GET' : 'POST', address.resolve(path))
         .timeout(const Duration(seconds: 10));
+    _checkGeneration(generation);
     request.headers.set(
       'X-Tangerine-Capabilities',
       'progress-intent-v1,field-preferences-v1,music-metadata-v1',
@@ -628,7 +692,7 @@ class LanSyncClient {
     request.followRedirects =
         false; // Never forward pairing credentials to redirects.
     if (authenticate) {
-      request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $_token');
+      request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
     }
     if (body != null) {
       request.headers.contentType = ContentType.json;
@@ -645,6 +709,7 @@ class LanSyncClient {
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw SyncRequestException(response.statusCode);
     }
+    _checkGeneration(generation);
     final decoded = jsonDecode(utf8.decode(bytes));
     if (decoded is! Map<String, dynamic>) {
       throw const FormatException('Invalid host response.');
@@ -652,17 +717,35 @@ class LanSyncClient {
     return decoded;
   }
 
+  bool _isCurrent(int generation) => !_disposed && generation == _generation;
+
+  void _checkGeneration(int generation) {
+    if (!_isCurrent(generation)) {
+      throw const FormatException('The host connection changed.');
+    }
+  }
+
+  Future<void> _updateCredentials(Future<void> Function() update) {
+    final work = _credentialTail.then((_) => update());
+    _credentialTail = work.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace __) {},
+    );
+    return work;
+  }
+
   Future<void> disconnect({bool forget = false}) async {
-    _generation++;
+    final generation = ++_generation;
     _timer?.cancel();
     _http?.close(force: true);
     _http = null;
-    await _activeSync;
     _address = null;
     _token = null;
     _attempt = 0;
-    if (forget) await credentials.clear();
-    if (!_disposed) _emit(ConnectionPhase.disconnected);
+    final forgotten = forget ? _updateCredentials(credentials.clear) : null;
+    await _activeSync;
+    await forgotten;
+    if (_isCurrent(generation)) _emit(ConnectionPhase.disconnected);
   }
 
   String _friendly(Object error) => error is SyncRequestException

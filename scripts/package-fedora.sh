@@ -5,6 +5,7 @@ version="${1:?Pass release version}"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.+~-][a-zA-Z0-9.]+)?$ ]] || { echo 'Invalid version' >&2; exit 1; }
 bundle="$(pwd)/build/linux/x64/release/bundle"
 [[ -x "$bundle/study_stream" ]] || { echo 'Release bundle missing' >&2; exit 1; }
+python3 scripts/check-release-bundle.py "$bundle"
 top=$(mktemp -d)
 trap 'rm -rf "$top"' EXIT
 mkdir -p "$top/BUILD" "$top/RPMS" "$top/SOURCES" "$top/SPECS" "$top/SRPMS" dist

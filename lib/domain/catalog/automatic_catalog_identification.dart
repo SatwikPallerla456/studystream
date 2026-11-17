@@ -32,6 +32,7 @@ class AutomaticCatalogIdentification {
   Future<({String state, String? reason})> run(
     Item item, {
     required bool Function() isCurrent,
+    Future<bool> Function()? canPublish,
   }) async {
     final store = CatalogIdentityStore(db),
         catalog = MediaCatalogRepository(db);
@@ -163,6 +164,7 @@ class AutomaticCatalogIdentification {
           .getSingleOrNull();
       if (offline != null || await store.decision(item.id) != null) return;
       if (_identity(await catalog.metadata(current)) != _identity(data)) return;
+      if (await canPublish?.call() == false || !isCurrent()) return;
       await store.select(
         current,
         details,

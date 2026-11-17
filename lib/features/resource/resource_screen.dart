@@ -50,6 +50,7 @@ class _ResourceScreenState extends ConsumerState<ResourceScreen>
   bool _loading = true;
   bool _navigating = false;
   bool _focusMode = false;
+  HttpClient? _resourceHttp;
   VoidCallback? _releaseLibraryProcessing;
 
   @override
@@ -84,14 +85,22 @@ class _ResourceScreenState extends ConsumerState<ResourceScreen>
       }
       String? remoteText;
       if (remote && ['txt', 'html', 'link', 'image'].contains(item.itemType)) {
+        if (!mounted) return;
         final source = await ref.read(lanSyncClientProvider).sourceFor(item);
-        final client = HttpClient()
+        if (!mounted) return;
+        final client = _resourceHttp = HttpClient()
           ..connectionTimeout = const Duration(seconds: 8);
+        final deadline = Timer(
+          const Duration(minutes: 2),
+          () => client.close(force: true),
+        );
         try {
           final request = await client.getUrl(source.uri);
           request.followRedirects = false;
           source.headers.forEach(request.headers.set);
-          final response = await request.close();
+          final response = await request.close().timeout(
+            const Duration(seconds: 15),
+          );
           if (response.statusCode != 200) {
             throw StateError('The host could not open this resource.');
           }
@@ -110,14 +119,18 @@ class _ResourceScreenState extends ConsumerState<ResourceScreen>
             remoteText = utf8.decode(bytes.takeBytes());
           }
         } finally {
+          deadline.cancel();
           client.close(force: true);
+          _resourceHttp = null;
         }
       }
       if (!mounted) return;
       final saved = await _database.getReadingByItemId(item.id);
+      if (!mounted) return;
       final preferences = await ref
           .read(appPreferencesRepositoryProvider)
           .load();
+      if (!mounted) return;
       if (!_experience.photo)
         _writer =
             ReadingProgressWriter(
@@ -293,6 +306,7 @@ class _ResourceScreenState extends ConsumerState<ResourceScreen>
   @override
   void dispose() {
     _releaseLibraryProcessing?.call();
+    _resourceHttp?.close(force: true);
     WidgetsBinding.instance.removeObserver(this);
     _saveTimer?.cancel();
     _scrollController

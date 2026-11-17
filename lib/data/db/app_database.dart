@@ -533,6 +533,10 @@ class AppDatabase extends _$AppDatabase {
           if (existing != null && existing.data['namespace'] != namespace) {
             throw const FormatException('Source namespace cannot change');
           }
+          if (existing != null) {
+            // Preserve the approved root on this installation during restore.
+            continue;
+          }
         }
         final fielded =
             table == 'media_records' &&
@@ -697,7 +701,21 @@ class AppDatabase extends _$AppDatabase {
         await into(sections).insertOnConflictUpdate(section);
       }
       for (final item in scannedItems) {
-        await into(items).insertOnConflictUpdate(item);
+        final current = await getItemById(item.id.value);
+        await into(items).insertOnConflictUpdate(
+          current == null
+              ? item
+              : item.copyWith(
+                  title: Value(current.title),
+                  userTitle: Value(current.userTitle),
+                  durationSeconds: Value(current.durationSeconds),
+                  pageCount: Value(current.pageCount),
+                  thumbnailPath: Value(current.thumbnailPath),
+                  createdAt: Value(current.createdAt),
+                  updatedAt: Value(current.updatedAt),
+                  version: Value(current.version),
+                ),
+        );
       }
 
       var missing = 0;
@@ -1590,21 +1608,35 @@ class AppDatabase extends _$AppDatabase {
   Future<void> upsertBookmark(BookmarksCompanion data) =>
       into(bookmarks).insertOnConflictUpdate(data);
 
-  Future<void> deleteNoteSoft(String id) =>
-      (update(notes)..where((t) => t.id.equals(id))).write(
-        NotesCompanion(
-          deleted: const Value(true),
-          updatedAt: Value(DateTime.now().millisecondsSinceEpoch),
-        ),
-      );
+  Future<void> deleteNoteSoft(String id, {String? libraryId}) =>
+      (update(notes)..where(
+            (t) =>
+                t.id.equals(id) &
+                (libraryId == null
+                    ? const Constant(true)
+                    : t.libraryId.equals(libraryId)),
+          ))
+          .write(
+            NotesCompanion(
+              deleted: const Value(true),
+              updatedAt: Value(DateTime.now().millisecondsSinceEpoch),
+            ),
+          );
 
-  Future<void> deleteBookmarkSoft(String id) =>
-      (update(bookmarks)..where((t) => t.id.equals(id))).write(
-        BookmarksCompanion(
-          deleted: const Value(true),
-          updatedAt: Value(DateTime.now().millisecondsSinceEpoch),
-        ),
-      );
+  Future<void> deleteBookmarkSoft(String id, {String? libraryId}) =>
+      (update(bookmarks)..where(
+            (t) =>
+                t.id.equals(id) &
+                (libraryId == null
+                    ? const Constant(true)
+                    : t.libraryId.equals(libraryId)),
+          ))
+          .write(
+            BookmarksCompanion(
+              deleted: const Value(true),
+              updatedAt: Value(DateTime.now().millisecondsSinceEpoch),
+            ),
+          );
 
   Future<void> upsertKnownDevice(KnownDevicesCompanion data) =>
       into(knownDevices).insertOnConflictUpdate(data);
@@ -1623,6 +1655,17 @@ class AppDatabase extends _$AppDatabase {
       (update(knownDevices)..where((t) => t.id.equals(id))).write(
         const KnownDevicesCompanion(revoked: Value(true)),
       );
+
+  Future<bool> markDeviceSeen(String id, {String? address}) async =>
+      await (update(
+        knownDevices,
+      )..where((t) => t.id.equals(id) & t.approved & t.revoked.not())).write(
+        KnownDevicesCompanion(
+          lastSeenAt: Value(DateTime.now().millisecondsSinceEpoch),
+          lastAddress: Value(address),
+        ),
+      ) ==
+      1;
 
   Future<void> markDeviceSynced(String id, {String? address}) =>
       (update(knownDevices)..where((t) => t.id.equals(id))).write(
@@ -1689,45 +1732,68 @@ class AppDatabase extends _$AppDatabase {
     },
   );
 
-  Future<Map<String, Object?>> exportSyncData() async {
-    final snapshot = await exportData();
-    final libraryRows = (snapshot['libraries']! as List<Object?>)
-        .whereType<Map<String, dynamic>>()
-        .map((row) {
-          final safe = Map<String, dynamic>.of(row);
-          safe['rootFolderPath'] = '';
-          safe['coverPath'] = null;
-          return safe;
-        })
-        .toList();
-    final itemRows = (snapshot['items']! as List<Object?>)
-        .whereType<Map<String, dynamic>>()
-        .map((row) {
-          final safe = Map<String, dynamic>.of(row);
-          safe['filePath'] = '';
-          safe['thumbnailPath'] = null;
-          safe['fingerprint'] = null;
-          return safe;
-        })
-        .toList();
-    final sectionRows = (snapshot['sections']! as List<Object?>)
-        .whereType<Map<String, dynamic>>()
-        .map((row) {
-          final safe = Map<String, dynamic>.of(row);
-          safe['folderPath'] = '';
-          return safe;
-        })
-        .toList();
-    final mediaRows = (snapshot['mediaRecords']! as List)
-        .cast<Map<String, dynamic>>()
-        .map(MediaRecordContract.forTransport)
-        .whereType<Map<String, dynamic>>()
-        .toList();
+  Future<Map<String, Object?>> exportSyncData(
+    Set<String> libraryIds,
+  ) => transaction(() async {
+    const names = {
+      'playback_progress': 'playback',
+      'reading_progress': 'reading',
+      'media_records': 'mediaRecords',
+    };
+    final rows = {
+      for (final kind in SyncChangeJournal.legacyKinds)
+        names[kind] ?? kind: <Map<String, dynamic>>[],
+    };
+    final catalog = <String, List<Map<String, dynamic>>>{};
+    final journal = SyncChangeJournal(this);
+    final sectionLibraries = <String, String>{};
+    final itemLibraries = <String, String>{};
+    var size = 0;
+    String? cursor;
+    do {
+      final page = await journal.bootstrap(libraryIds, cursor: cursor);
+      for (final event in page['events'] as List) {
+        final kind = event['entity_kind'] as String;
+        final row = event['record'] as Map<String, dynamic>;
+        final libraryId = row['library_id'] ?? row['libraryId'];
+        final itemId = row['item_id'] ?? row['itemId'];
+        if (kind == 'sections') {
+          sectionLibraries[row['id'] as String] = libraryId as String;
+        } else if (kind == 'items') {
+          if (sectionLibraries[row['sectionId']] != libraryId) continue;
+          itemLibraries[row['id'] as String] = libraryId as String;
+        } else if (itemId != null &&
+            (!itemLibraries.containsKey(itemId) ||
+                libraryId != null && itemLibraries[itemId] != libraryId)) {
+          continue;
+        }
+        if (kind == 'media_records' &&
+            {'collection', 'playlist', 'album'}.contains(row['kind'])) {
+          final members =
+              (jsonDecode(row['payload'] as String) as Map)['items'];
+          if (members is! List ||
+              !members.every((id) => itemLibraries[id] == libraryId))
+            continue;
+        }
+        size += utf8.encode(jsonEncode(row)).length + 1;
+        if (size > 10 * 1024 * 1024 - 8192) {
+          throw const FormatException(
+            'This catalog exceeds the legacy transfer limit. Update the companion to use paged sync.',
+          );
+        }
+        if (SyncChangeJournal.legacyKinds.contains(kind)) {
+          rows[names[kind] ?? kind]!.add(row);
+        } else {
+          (catalog[kind] ??= []).add(row);
+        }
+      }
+      cursor = page['next'] as String?;
+    } while (cursor != null);
     return {
-      'schemaVersion':
-          3, // Legacy transport adapter; independent of local schema.
-      'exportedAt': snapshot['exportedAt'],
+      'schemaVersion': 3,
+      'exportedAt': DateTime.now().toUtc().toIso8601String(),
       'protocolVersion': 2,
+      'changeCursor': await journal.head(),
       'capabilities': [
         'catalog-v2',
         'reader-locator-v1',
@@ -1737,15 +1803,10 @@ class AppDatabase extends _$AppDatabase {
         'music-metadata-v1',
         'library-grants-v1',
       ],
-      'catalogRows': await CatalogIdentityStore(this).transportRows(),
-      'libraries': libraryRows,
-      'sections': sectionRows,
-      'items': itemRows,
-      for (final key in ['playback', 'reading', 'notes', 'bookmarks'])
-        key: snapshot[key],
-      'mediaRecords': mediaRows,
+      'catalogRows': catalog,
+      ...rows,
     };
-  }
+  });
 
   Future<void> importData(Map<String, Object?> snapshot) async {
     final backupVersion = snapshot['schemaVersion'];
@@ -1794,6 +1855,9 @@ class AppDatabase extends _$AppDatabase {
                   : remote.copyWith(
                       folderPath: local.folderPath,
                       libraryId: local.libraryId,
+                      relativePath: local.relativePath,
+                      parentSectionId: Value(local.parentSectionId),
+                      unavailable: local.unavailable,
                     ),
             );
           }
@@ -1809,6 +1873,13 @@ class AppDatabase extends _$AppDatabase {
                       filePath: local.filePath,
                       libraryId: local.libraryId,
                       sectionId: local.sectionId,
+                      filename: local.filename,
+                      relativePath: local.relativePath,
+                      itemType: local.itemType,
+                      fileSize: Value(local.fileSize),
+                      modifiedAt: Value(local.modifiedAt),
+                      fingerprint: Value(local.fingerprint),
+                      thumbnailPath: Value(local.thumbnailPath),
                       unavailable: local.unavailable,
                     ),
             );
@@ -1823,6 +1894,11 @@ class AppDatabase extends _$AppDatabase {
           final local = await (select(
             notes,
           )..where((t) => t.id.equals(remote.id))).getSingleOrNull();
+          if (local != null &&
+              (local.libraryId != remote.libraryId ||
+                  local.itemId != remote.itemId)) {
+            throw const FormatException('Backup note ownership cannot change');
+          }
           final selected = local == null
               ? [remote]
               : SyncConflictResolver.preserveUserContentConflict(
@@ -1838,6 +1914,13 @@ class AppDatabase extends _$AppDatabase {
           final local = await (select(
             bookmarks,
           )..where((t) => t.id.equals(remote.id))).getSingleOrNull();
+          if (local != null &&
+              (local.libraryId != remote.libraryId ||
+                  local.itemId != remote.itemId)) {
+            throw const FormatException(
+              'Backup bookmark ownership cannot change',
+            );
+          }
           final selected = local == null
               ? [remote]
               : SyncConflictResolver.preserveUserContentConflict(
@@ -1857,7 +1940,11 @@ class AppDatabase extends _$AppDatabase {
           if (itemId is! String || sourceId is! String || relative is! String)
             throw const FormatException('Invalid asset binding');
           final item = await getItemById(itemId);
-          if (item != null)
+          final existing = await customSelect(
+            'SELECT 1 FROM item_assets WHERE item_id=?',
+            variables: [Variable(itemId)],
+          ).getSingleOrNull();
+          if (item != null && existing == null)
             await LibrarySourceStore(this).bind(item, sourceId, relative);
         }
         await LibrarySourceStore(this).backfill();

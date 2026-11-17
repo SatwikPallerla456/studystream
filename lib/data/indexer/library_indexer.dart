@@ -98,10 +98,13 @@ class LibraryIndexer {
     required String title,
     String? existingLibraryId,
     LibrarySource? source,
+    LibraryKind? initialKind,
+    bool verifyContents = false,
     ScanProgressCallback? onProgress,
     ScanCancellationToken? cancellationToken,
   }) {
     final scan = _queue.then((_) async {
+      cancellationToken?.throwIfCancelled();
       if (source != null &&
           (existingLibraryId != source.libraryId ||
               !p.equals(
@@ -115,25 +118,37 @@ class LibraryIndexer {
           stableId(p.canonicalize(p.normalize(rootFolderPath)));
       final sourceId = source?.id ?? 'legacy:$libraryId';
       final store = LibrarySourceStore(db);
-      final session = await store.begin(sourceId, rootFolderPath);
+      final session = await db.transaction(() async {
+        final registered = await db
+            .customSelect(
+              'SELECT root_path FROM library_sources WHERE id=? AND library_id=?',
+              variables: [drift.Variable(sourceId), drift.Variable(libraryId)],
+            )
+            .getSingleOrNull();
+        if (source != null && registered == null ||
+            registered != null &&
+                !p.equals(
+                  registered.read<String>('root_path'),
+                  rootFolderPath,
+                )) {
+          throw const FormatException(
+            'The source moved. Scan its current folder.',
+          );
+        }
+        return store.begin(sourceId, rootFolderPath);
+      });
       try {
-        final result = await _scanRootFolder(
+        return await _scanRootFolder(
           rootFolderPath: rootFolderPath,
           title: title,
           existingLibraryId: existingLibraryId,
           source: source,
+          initialKind: initialKind,
+          verifyContents: verifyContents,
           onProgress: onProgress,
           cancellationToken: cancellationToken,
           sessionId: session,
         );
-        await store.finish(
-          session,
-          result.outcome,
-          discovered: result.importedItems,
-          processed: result.importedItems,
-          errors: jsonEncode(result.errors),
-        );
-        return result;
       } on ScanCancelledException {
         await store.finish(session, 'cancelled');
         rethrow;
@@ -156,6 +171,8 @@ class LibraryIndexer {
     required String sessionId,
     String? existingLibraryId,
     LibrarySource? source,
+    LibraryKind? initialKind,
+    required bool verifyContents,
     ScanProgressCallback? onProgress,
     ScanCancellationToken? cancellationToken,
   }) async {
@@ -165,6 +182,7 @@ class LibraryIndexer {
         existingLibraryId ?? stableId(p.canonicalize(rootDir.path));
     final now = DateTime.now().millisecondsSinceEpoch;
     final catalog = MediaCatalogRepository(db);
+    final store = LibrarySourceStore(db);
     final namespace = source?.namespace ?? '';
     String sourcePath(String relative) => namespace.isEmpty
         ? relative
@@ -174,19 +192,21 @@ class LibraryIndexer {
         : relative == namespace || p.isWithin(namespace, relative);
 
     if (!await rootDir.exists()) {
-      final existing = await db.getLibraryById(libraryId);
-      if (source != null) {
-        await catalog.setSourceAvailability(source, true);
-      } else if (existing != null) {
-        await db.markLibraryUnavailable(libraryId, true);
-      }
+      await db.transaction(() async {
+        token.throwIfCancelled();
+        if (!await store.isRunning(sessionId)) return;
+        if (source != null) {
+          await catalog.setSourceAvailability(source, true);
+        } else if (await db.getLibraryById(libraryId) != null) {
+          await db.markLibraryUnavailable(libraryId, true);
+        }
+        await store.finish(sessionId, 'unavailable');
+      });
       throw FileSystemException(
         'The selected folder is no longer available.',
         rootDir.path,
       );
     }
-
-    final existingLibrary = await db.getLibraryById(libraryId);
 
     final errors = <String>[];
     final unreadableDirectories = <String>{};
@@ -291,10 +311,17 @@ class LibraryIndexer {
                   ..limit(100))
                 .get();
         for (final item in page) {
+          final path = p.normalize(File(item.filePath).absolute.path);
           if (belongs(item.relativePath) &&
               !claimed.contains(item.id) &&
-              !discovered.contains(item.relativePath))
+              !discovered.contains(item.relativePath) &&
+              !unreadableFiles.contains(path) &&
+              !unreadableDirectories.any(
+                (directory) => path == directory || p.isWithin(directory, path),
+              ) &&
+              (await File(path).stat()).type == FileSystemEntityType.notFound) {
             matches.add(item);
+          }
           if (matches.length > 1) return matches;
         }
         if (page.length < 100) return matches;
@@ -308,6 +335,7 @@ class LibraryIndexer {
           sourcePath(p.relative(file.path, from: rootDir.path)),
     };
     final fingerprints = <String, String>{};
+    final fingerprintStats = <String, FileStat>{};
     final fingerprintCounts = <String, int>{};
     for (final folder in folders) {
       for (final file in folder.files) {
@@ -319,13 +347,16 @@ class LibraryIndexer {
           final stat = await file.stat();
           final cached = previous?.fingerprint;
           final fingerprint =
-              cached != null &&
+              !verifyContents &&
+                  cached != null &&
+                  !previous!.unavailable &&
                   cached.startsWith('sha256:') &&
-                  previous!.fileSize == stat.size &&
+                  previous.fileSize == stat.size &&
                   previous.modifiedAt == stat.modified.millisecondsSinceEpoch
               ? cached
               : await fingerprintFile(file, cancellationToken: token);
           fingerprints[file.path] = fingerprint;
+          fingerprintStats[file.path] = stat;
           if (previous?.fingerprint != fingerprint) {
             fingerprintCounts.update(
               fingerprint,
@@ -394,6 +425,13 @@ class LibraryIndexer {
         final file = folder.files[itemIndex];
         try {
           final stat = await file.stat();
+          final verified = fingerprintStats[file.path];
+          if (stat.type != FileSystemEntityType.file ||
+              verified != null &&
+                  (stat.size != verified.size ||
+                      stat.modified != verified.modified)) {
+            throw const FileSystemException('File changed during scan');
+          }
           final relativePath = sourcePath(
             p.relative(file.path, from: rootDir.path),
           );
@@ -498,10 +536,23 @@ class LibraryIndexer {
         if (insideUnreadableDirectory) seenSectionIds.add(section.id);
       }
     }
-    await LibrarySourceStore(db).stage(sessionId, itemRows);
     var missingItems = 0;
     await db.transaction(() async {
       token.throwIfCancelled();
+      if (!await store.isRunning(sessionId)) {
+        throw const FormatException(
+          'The source moved or a newer scan started.',
+        );
+      }
+      if (!await rootDir.exists()) {
+        throw const FileSystemException(
+          'The folder disconnected during scanning.',
+        );
+      }
+      final existingLibrary = await db.getLibraryById(libraryId);
+      if (existingLibraryId != null && existingLibrary == null) {
+        throw const FormatException('The library no longer exists.');
+      }
       await db.upsertLibrary(
         LibrariesCompanion.insert(
           id: libraryId,
@@ -539,6 +590,9 @@ class LibraryIndexer {
           now,
         ],
       );
+      if (initialKind != null) {
+        await catalog.setLibraryKind(libraryId, initialKind);
+      }
       await CatalogIdentityStore(db).backfill();
       for (final row in itemRows) {
         final item = await db.getItemById(row.id.value);
@@ -549,14 +603,24 @@ class LibraryIndexer {
             p.relative(row.filePath.value, from: rootDir.path),
           );
         if (item != null) await LibraryProcessingStore(db).enqueue(item);
+        token.throwIfCancelled();
       }
-    });
-    if (source != null) await catalog.setSourceAvailability(source, false);
-    if (namespace.isEmpty)
-      await db.customStatement(
-        'UPDATE library_sources SET root_path = ?, unavailable = 0 WHERE id = ?',
-        [rootDir.path, 'legacy:$libraryId'],
+      if (source != null) await catalog.setSourceAvailability(source, false);
+      if (namespace.isEmpty) {
+        await db.customStatement(
+          'UPDATE library_sources SET unavailable=0 WHERE id=?',
+          ['legacy:$libraryId'],
+        );
+      }
+      token.throwIfCancelled();
+      await store.finish(
+        sessionId,
+        errors.isEmpty ? 'complete' : 'partial',
+        discovered: discoveredFiles,
+        processed: itemRows.length,
+        errors: jsonEncode(errors),
       );
+    });
     onProgress?.call(
       ScanProgress(
         phase: 'Complete',

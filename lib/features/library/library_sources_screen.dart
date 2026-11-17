@@ -34,6 +34,9 @@ class _LibrarySourcesState extends ConsumerState<LibrarySourcesScreen> {
   String? _message;
   bool _loading = true;
   bool _savingKind = false;
+  bool _choosingSource = false;
+  bool get _busy =>
+      _loading || _savingKind || _choosingSource || _token != null;
   late final AppDatabase _db;
   late final MediaCatalogRepository _catalog;
   @override
@@ -91,6 +94,7 @@ class _LibrarySourcesState extends ConsumerState<LibrarySourcesScreen> {
             title: library!.title,
             existingLibraryId: source.libraryId,
             source: source,
+            verifyContents: true,
             cancellationToken: token,
             onProgress: (value) {
               if (mounted) setState(() => _progress = value);
@@ -115,36 +119,43 @@ class _LibrarySourcesState extends ConsumerState<LibrarySourcesScreen> {
         );
     } finally {
       if (mounted) {
-        setState(() {
-          _token = null;
-          _progress = null;
-        });
         await _load();
+        if (mounted) {
+          setState(() {
+            _token = null;
+            _progress = null;
+          });
+        }
       }
     }
   }
 
   Future<void> _choose({LibrarySource? source}) async {
-    final root = await FilePicker.platform.getDirectoryPath(
-      dialogTitle: source == null
-          ? 'Add a library source'
-          : 'Relink this source',
-    );
-    if (root == null || !mounted) return;
+    if (_busy) return;
+    setState(() => _choosingSource = true);
     try {
+      final root = await FilePicker.platform.getDirectoryPath(
+        dialogTitle: source == null
+            ? 'Add a library source'
+            : 'Relink this source',
+      );
+      if (root == null || !mounted) return;
       await FolderAccess.retain(root);
+      if (!mounted) return;
       final selected = source == null
           ? await _catalog.addSource(widget.libraryId, root)
           : source;
       if (source != null) await _catalog.relinkSource(source, root);
       await _load();
-      await _scan(_sources.firstWhere((s) => s.id == selected.id));
+      if (mounted) await _scan(_sources.firstWhere((s) => s.id == selected.id));
     } on Object catch (error) {
       if (mounted)
         setState(
           () => _message =
               'This folder could not be added or relinked. Check file access and try again.',
         );
+    } finally {
+      if (mounted) setState(() => _choosingSource = false);
     }
   }
 
@@ -178,7 +189,7 @@ class _LibrarySourcesState extends ConsumerState<LibrarySourcesScreen> {
                   icon: mediaCategoryIcon(kind),
                 ),
             ],
-            onChanged: _token != null || _loading || _savingKind
+            onChanged: _busy
                 ? null
                 : (value) async {
                     if (_savingKind) return;
@@ -221,9 +232,9 @@ class _LibrarySourcesState extends ConsumerState<LibrarySourcesScreen> {
             description:
                 'Scan each source independently, or relink a folder that has moved.',
             trailing: TangerineInteraction(
-              enabled: _token == null && !_loading,
+              enabled: !_busy,
               child: FilledButton.icon(
-                onPressed: _token != null || _loading ? null : () => _choose(),
+                onPressed: _busy ? null : () => _choose(),
                 icon: const Icon(Icons.create_new_folder_outlined),
                 label: const Text('Add source folder'),
               ),
@@ -236,8 +247,10 @@ class _LibrarySourcesState extends ConsumerState<LibrarySourcesScreen> {
             LinearProgressIndicator(value: _progress?.fraction),
             Text(_progress?.phase ?? 'Preparing scan'),
             TextButton(
-              onPressed: _token!.cancel,
-              child: const Text('Cancel scan'),
+              onPressed: _token!.isCancelled
+                  ? null
+                  : () => setState(_token!.cancel),
+              child: Text(_token!.isCancelled ? 'Cancelling…' : 'Cancel scan'),
             ),
           ],
           if (_message != null)
@@ -306,19 +319,17 @@ class _LibrarySourcesState extends ConsumerState<LibrarySourcesScreen> {
                     runSpacing: 8,
                     children: [
                       TangerineInteraction(
-                        enabled: _token == null,
+                        enabled: !_busy,
                         child: TextButton.icon(
-                          onPressed: _token != null
-                              ? null
-                              : () => _scan(source),
+                          onPressed: _busy ? null : () => _scan(source),
                           icon: const Icon(Icons.sync_rounded),
                           label: const Text('Scan / retry'),
                         ),
                       ),
                       TangerineInteraction(
-                        enabled: _token == null,
+                        enabled: !_busy,
                         child: TextButton.icon(
-                          onPressed: _token != null
+                          onPressed: _busy
                               ? null
                               : () => _choose(source: source),
                           icon: const Icon(Icons.folder_copy_outlined),

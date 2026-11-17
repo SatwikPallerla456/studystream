@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:ui' show AppExitResponse, Offset, Size;
 
 import 'package:flutter/material.dart';
@@ -12,6 +11,7 @@ import 'package:go_router/go_router.dart';
 import '../../data/db/app_database.dart';
 import '../../data/providers/app_providers.dart';
 import '../../data/reader/book_page_source.dart';
+import '../../data/reader/reader_download.dart';
 import '../../data/reader/publication_content.dart';
 import '../../data/reader/publication_server.dart';
 import '../../data/reader/reader_thumbnail_store.dart';
@@ -52,7 +52,6 @@ class _BookReaderState extends ConsumerState<BookReaderScreen>
   late final AppDatabase _db;
   Item? _item;
   BookPageSource? _source;
-  BookPageSource? _pendingSource;
   ReaderSessionStore? _session;
   ReadingProgressWriter? _writer;
   final _jobs = ReaderJobScheduler();
@@ -75,8 +74,8 @@ class _BookReaderState extends ConsumerState<BookReaderScreen>
   final _colors = <int, ReaderEdgeColors>{};
   ReaderLocator? _restored;
   ReaderViewportState? _viewState;
-  Directory? _temporary;
-  HttpClient? _http;
+  ReaderDownload? _temporary;
+  Future<void>? _opening;
   Timer? _settle;
   Future<void> _saveTail = Future.value();
   String? _error;
@@ -116,10 +115,18 @@ class _BookReaderState extends ConsumerState<BookReaderScreen>
     _releaseLibraryProcessing = ref.read(libraryProcessingProvider).hold();
     _db = ref.read(appDatabaseProvider);
     WidgetsBinding.instance.addObserver(this);
-    _load();
+    _open();
+  }
+
+  void _open() {
+    if (_opening != null || _closing) return;
+    _opening = _load().whenComplete(() => _opening = null);
   }
 
   Future<void> _load() async {
+    ReaderDownload? temporary;
+    BookPageSource? pendingSource;
+    String? failure;
     try {
       final item = await _db.getItemById(widget.itemId);
       if (item == null || item.unavailable)
@@ -128,49 +135,19 @@ class _BookReaderState extends ConsumerState<BookReaderScreen>
         );
       _item = item;
       _revision = await CatalogIdentityStore(_db).contentRevision(item);
+      _cancel.check();
       var path = item.filePath;
       if (path.startsWith('remote:')) {
         final remote = await ref.read(lanSyncClientProvider).sourceFor(item);
-        _temporary = await Directory.systemTemp.createTemp('tangerine-reader-');
-        final file = File('${_temporary!.path}/book');
-        _http = HttpClient()..connectionTimeout = const Duration(seconds: 20);
-        final request = await _http!.getUrl(remote.uri);
-        request.followRedirects = false;
-        remote.headers.forEach(request.headers.set);
-        final response = await request.close().timeout(
-          const Duration(seconds: 30),
-        );
-        if (response.statusCode != 200 ||
-            response.contentLength > 512 * 1024 * 1024)
-          throw StateError(
-            'The server could not supply this book (maximum 512 MiB).',
-          );
-        final sink = file.openWrite();
-        var bytes = 0;
-        try {
-          await for (final chunk in response.timeout(
-            const Duration(seconds: 30),
-          )) {
-            _cancel.check();
-            bytes += chunk.length;
-            if (bytes > 512 * 1024 * 1024)
-              throw StateError('Book download exceeds 512 MiB');
-            sink.add(chunk);
-          }
-        } finally {
-          await sink.close();
-        }
-        path = file.path;
+        temporary = await ReaderDownload.open(remote, _cancel);
+        path = temporary.file.path;
       }
-      final source = await ArchiveBookSource.open(
+      _cancel.check();
+      final source = pendingSource = await ArchiveBookSource.open(
         path,
         epub: item.itemType == 'epub',
       );
-      _pendingSource = source;
-      if (_closing) {
-        await source.dispose();
-        return;
-      }
+      _cancel.check();
       _session = ReaderSessionStore(_db, item);
       _options = await _session!.settings();
       final saved = await _db.getReadingByItemId(item.id);
@@ -268,7 +245,9 @@ class _BookReaderState extends ConsumerState<BookReaderScreen>
       _cancel.check();
       _thumbnails = ReaderThumbnailStore('${item.id}:$_revision');
       _source = source;
-      _pendingSource = null;
+      _temporary = temporary;
+      pendingSource = null;
+      temporary = null;
       _visited.add(_page);
       _writer =
           ReadingProgressWriter(
@@ -284,9 +263,28 @@ class _BookReaderState extends ConsumerState<BookReaderScreen>
       if (widget.initialPage != null || widget.initialStudyAnchor != null)
         _writer?.markPositionIntent();
       if (mounted) setState(() {});
+    } on ReaderCancelled {
+      return;
     } catch (error) {
-      if (mounted && error is! ReaderCancelled)
-        setState(() => _error = error.toString());
+      failure = error is StateError
+          ? '${error.message}'
+          : 'Tangerine could not open this book. Check its source and try again.';
+    } finally {
+      await _closeBook(pendingSource, temporary);
+    }
+    if (!_closing && mounted && failure != null) {
+      setState(() => _error = failure);
+    }
+  }
+
+  Future<void> _closeBook(
+    BookPageSource? source,
+    ReaderDownload? temporary,
+  ) async {
+    try {
+      await source?.dispose();
+    } finally {
+      await temporary?.dispose();
     }
   }
 
@@ -1124,21 +1122,25 @@ class _BookReaderState extends ConsumerState<BookReaderScreen>
     _closing = true;
     _cancel.cancel();
     _settle?.cancel();
-    _http?.close(force: true);
     WidgetsBinding.instance.removeObserver(this);
     final save = _save();
     _jobs.dispose();
     _pageCache.clear();
     _thumbnails?.dispose();
     unawaited(
-      save.catchError((Object _) {}).whenComplete(() async {
-        await _writer?.dispose();
-        await _session?.flushed;
-        await _jobs.settled;
-        await _source?.dispose();
-        await _pendingSource?.dispose();
-        await _temporary?.delete(recursive: true);
-      }),
+      save
+          .catchError((Object _) {})
+          .whenComplete(() async {
+            try {
+              await _opening;
+              await _writer?.dispose();
+              await _session?.flushed;
+            } finally {
+              await _jobs.settled;
+              await _closeBook(_source, _temporary);
+            }
+          })
+          .catchError((Object _) {}),
     );
     _scroll.dispose();
     super.dispose();
@@ -1267,6 +1269,14 @@ class _BookReaderState extends ConsumerState<BookReaderScreen>
                       children: [
                         Text(_error!),
                         const SizedBox(height: 12),
+                        if (_source == null)
+                          FilledButton(
+                            onPressed: () {
+                              setState(() => _error = null);
+                              _open();
+                            },
+                            child: const Text('Retry opening book'),
+                          ),
                         TextButton(
                           onPressed: () => Navigator.of(context).pop(),
                           child: const Text('Back'),

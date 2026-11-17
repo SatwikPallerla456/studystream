@@ -2,7 +2,7 @@ name: Linux installer
 on:
   push:
     branches: [codex/studystream-reliability]
-    paths: ['.github/workflows/linux-release.yml', 'scripts/package-linux.sh', 'lib/**', 'packages/**', 'linux/**', 'pubspec.*']
+    paths: ['.github/workflows/linux-release.yml', 'scripts/package-linux.sh', 'scripts/check-release-bundle.py', 'lib/**', 'packages/**', 'linux/**', 'pubspec.*']
   workflow_dispatch:
     inputs:
       version:
@@ -22,7 +22,7 @@ jobs:
       - name: Install native build dependencies
         run: |
           apt-get update
-          apt-get install -y jq git curl ca-certificates unzip xz-utils clang cmake ninja-build pkg-config g++ libgtk-3-dev liblzma-dev libsecret-1-dev libnotify-dev libayatana-appindicator3-dev libvlc-dev vlc-plugin-base libmpv-dev libepoxy-dev libwpewebkit-2.0-dev libwpebackend-fdo-1.0-dev libwpe-1.0-dev libwayland-dev
+          apt-get install -y jq git curl ca-certificates unzip xz-utils clang cmake ninja-build pkg-config g++ python3 libgtk-3-dev liblzma-dev libsecret-1-dev libnotify-dev libayatana-appindicator3-dev libvlc-dev vlc-plugin-base libmpv-dev libepoxy-dev libwpewebkit-2.0-dev libwpebackend-fdo-1.0-dev libwpe-1.0-dev libwayland-dev
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
         with:

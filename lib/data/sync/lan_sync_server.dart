@@ -304,16 +304,14 @@ class LanSyncServer {
         );
         return await _json(request, HttpStatus.ok, {'status': 'disconnected'});
       }
-      await database.upsertKnownDevice(
-        device
-            .toCompanion(true)
-            .copyWith(
-              lastSeenAt: drift.Value(DateTime.now().millisecondsSinceEpoch),
-              lastAddress: drift.Value(
-                request.connectionInfo?.remoteAddress.address,
-              ),
-            ),
-      );
+      if (!await database.markDeviceSeen(
+        device.id,
+        address: request.connectionInfo?.remoteAddress.address,
+      )) {
+        return _json(request, HttpStatus.unauthorized, {
+          'error': 'This device is no longer approved',
+        });
+      }
       final access = LibraryAccessStore(database);
       final browse = await access.allowed(device.id, 'browse');
       final mutate = await access.allowed(device.id, 'mutate');
@@ -512,7 +510,7 @@ class LanSyncServer {
         }
       }
       if (request.method == 'GET' && request.uri.path == '/v1/snapshot') {
-        final snapshot = await _hostedSnapshot(allowed: browse);
+        final snapshot = await database.exportSyncData(browse);
         await database.markDeviceSynced(
           device.id,
           address: request.connectionInfo?.remoteAddress.address,
@@ -626,75 +624,6 @@ class LanSyncServer {
           )
           .map((library) => library.id)
           .toSet();
-
-  Future<Map<String, Object?>> _hostedSnapshot({Set<String>? allowed}) =>
-      database.transaction(() async {
-        final snapshot = await database.exportSyncData();
-        final localLibraries = (await _hostedLibraryIds()).intersection(
-          allowed ?? await _hostedLibraryIds(),
-        );
-        List<Map<String, dynamic>> rows(String key) =>
-            (snapshot[key] as List).cast<Map<String, dynamic>>();
-        final libraries = rows(
-          'libraries',
-        ).where((row) => localLibraries.contains(row['id'])).toList();
-        final sections = rows(
-          'sections',
-        ).where((row) => localLibraries.contains(row['libraryId'])).toList();
-        final sectionLibraries = {
-          for (final row in sections) row['id']: row['libraryId'],
-        };
-        final items = rows('items')
-            .where(
-              (row) =>
-                  localLibraries.contains(row['libraryId']) &&
-                  sectionLibraries[row['sectionId']] == row['libraryId'],
-            )
-            .toList();
-        final itemLibraries = {
-          for (final row in items) row['id']: row['libraryId'],
-        };
-        bool ownsItem(
-          Map<String, dynamic> row,
-          String libraryKey,
-          String itemKey,
-        ) =>
-            localLibraries.contains(row[libraryKey]) &&
-            (row[itemKey] == null ||
-                itemLibraries[row[itemKey]] == row[libraryKey]);
-        return {
-          'schemaVersion': snapshot['schemaVersion'],
-          'exportedAt': snapshot['exportedAt'],
-          'protocolVersion': snapshot['protocolVersion'],
-          'changeCursor': await SyncChangeJournal(database).head(),
-          'capabilities': snapshot['capabilities'],
-          'catalogRows': await CatalogIdentityStore(database).transportRows(
-            libraries: localLibraries,
-            itemIds: itemLibraries.keys.cast<String>().toSet(),
-          ),
-          'libraries': libraries,
-          'sections': sections,
-          'items': items,
-          for (final key in ['playback', 'reading'])
-            key: rows(
-              key,
-            ).where((row) => itemLibraries.containsKey(row['itemId'])).toList(),
-          for (final key in ['notes', 'bookmarks'])
-            key: rows(
-              key,
-            ).where((row) => ownsItem(row, 'libraryId', 'itemId')).toList(),
-          'mediaRecords': rows('mediaRecords').where((row) {
-            if (!ownsItem(row, 'library_id', 'item_id')) return false;
-            if (['collection', 'playlist', 'album'].contains(row['kind'])) {
-              final payload = jsonDecode(row['payload'] as String) as Map;
-              return (payload['items'] as List).every(
-                (id) => itemLibraries[id] == row['library_id'],
-              );
-            }
-            return true;
-          }).toList(),
-        };
-      });
 
   Future<void> _serveArtwork(
     HttpRequest request,

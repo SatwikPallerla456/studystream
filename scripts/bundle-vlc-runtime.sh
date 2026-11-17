@@ -14,7 +14,14 @@ mkdir -p "$destination" "$resources"
 # Dynamic loaders resolve plugin dependencies relative to this private rpath.
 identity="${EXPANDED_CODE_SIGN_IDENTITY:--}"
 if [ -z "$identity" ]; then identity=-; fi
-/usr/bin/find "$destination" "$resources/plugins" -type f -name '*.dylib' -exec /usr/bin/codesign --force --sign "$identity" --timestamp=none {} \;
+case "${CODE_SIGN_IDENTITY:-}" in
+  "Developer ID Application"*)
+    /usr/bin/find "$destination" "$resources/plugins" -type f -name '*.dylib' -exec /usr/bin/codesign --force --sign "$identity" --timestamp --options runtime {} +
+    ;;
+  *)
+    /usr/bin/find "$destination" "$resources/plugins" -type f -name '*.dylib' -exec /usr/bin/codesign --force --sign "$identity" --timestamp=none {} +
+    ;;
+esac
 # Retain the distributor's license alongside the bundled runtime.
 if [ -f "${VLC_APP_PATH:-/Applications/VLC.app}/Contents/Resources/COPYING.txt" ]; then
   /bin/cp "${VLC_APP_PATH:-/Applications/VLC.app}/Contents/Resources/COPYING.txt" "$destination/COPYING.txt"

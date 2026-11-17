@@ -38,14 +38,30 @@ class LibrarySourceStore {
   }
 
   /// Ambiguous or out-of-root legacy data stays unbound and requires relinking.
-  Future<void> backfill() async {
-    final rows = await db.customSelect(
-      '''SELECT i.* FROM items i
-      LEFT JOIN item_assets a ON a.item_id=i.id WHERE a.item_id IS NULL''',
-    ).get();
+  Future<void> backfill({String? libraryId}) async {
+    var cursor = '';
+    while (true) {
+      final rows = await db
+          .customSelect(
+            '''SELECT i.* FROM items i LEFT JOIN item_assets a ON a.item_id=i.id
+        WHERE i.id>? AND a.item_id IS NULL
+        ${libraryId == null ? '' : 'AND i.library_id=?'} ORDER BY i.id LIMIT 200''',
+            variables: [
+              Variable(cursor),
+              if (libraryId != null) Variable(libraryId),
+            ],
+          )
+          .get();
+      if (rows.isEmpty) return;
+      await _backfillPage(rows);
+      cursor = rows.last.data['id'] as String;
+    }
+  }
+
+  Future<void> _backfillPage(List<QueryRow> rows) async {
     for (final row in rows) {
-      final item = await db.getItemById(row.data['id'] as String);
-      if (item == null || !p.isAbsolute(item.filePath)) continue;
+      final item = db.items.map(row.data);
+      if (!p.isAbsolute(item.filePath)) continue;
       final relative = p.normalize(item.relativePath);
       if (p.isAbsolute(relative) || p.split(relative).contains('..')) continue;
       final secondary = relative.startsWith('@sources${p.separator}');
@@ -114,6 +130,7 @@ class LibrarySourceStore {
     String sourceId,
     String root,
   ) => db.transaction(() async {
+    await invalidateScans(sourceId);
     final row = await db
         .customSelect(
           'SELECT COALESCE(MAX(generation),0)+1 AS generation FROM source_scan_sessions WHERE source_id = ?',
@@ -134,6 +151,21 @@ class LibrarySourceStore {
     );
     return id;
   });
+
+  Future<void> invalidateScans(String sourceId) => db.customStatement(
+    "UPDATE source_scan_sessions SET outcome='superseded',finished_at=? WHERE source_id=? AND outcome='running'",
+    [DateTime.now().millisecondsSinceEpoch, sourceId],
+  );
+
+  Future<bool> isRunning(String id) async =>
+      await db
+          .customSelect(
+            "SELECT 1 FROM source_scan_sessions WHERE id=? AND outcome='running'",
+            variables: [Variable(id)],
+          )
+          .getSingleOrNull() !=
+      null;
+
   Future<void> finish(
     String id,
     String outcome, {
@@ -141,7 +173,7 @@ class LibrarySourceStore {
     int processed = 0,
     String errors = '[]',
   }) => db.customStatement(
-    'UPDATE source_scan_sessions SET outcome=?,finished_at=?,discovered=?,processed=?,errors=? WHERE id=?',
+    "UPDATE source_scan_sessions SET outcome=?,finished_at=?,discovered=?,processed=?,errors=? WHERE id=? AND outcome='running'",
     [
       outcome,
       DateTime.now().millisecondsSinceEpoch,
@@ -151,13 +183,4 @@ class LibrarySourceStore {
       id,
     ],
   );
-
-  Future<void> stage(String sessionId, List<ItemsCompanion> items) async {
-    for (final item in items) {
-      await db.customStatement(
-        'INSERT OR REPLACE INTO source_scan_discoveries(session_id,relative_path,item_id) VALUES(?,?,?)',
-        [sessionId, item.relativePath.value, item.id.value],
-      );
-    }
-  }
 }

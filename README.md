@@ -7,16 +7,18 @@ StudyStream provides course libraries, PDFs, learning progress, notes, bookmarks
 and device sync inside that interface. Existing app identifiers and database
 records are retained.
 
-The Tangerine update is underway. macOS now uses the original MyVLC libVLC engine
-through a native video/playback boundary. Other native platforms retain the
-explicit interim media_kit backend. Development macOS builds currently require
-VLC 3 at `/Applications/VLC.app`; runtime bundling is still pending.
+Native playback uses libVLC across macOS, Windows, Linux, Android and iOS.
+The macOS runner uses the retained MyVLC engine. The development build links
+against VLC 3 at `/Applications/VLC.app` by default and bundles its runtime
+when assembling the app. Set the Xcode build setting `VLC_APP_PATH` to select
+another VLC 3 installation. The preview's platform verification is recorded
+separately from feature implementation.
 
 Settings → **Preview MyVLC import** reads a selected `library.json` and previews
 local media, progress conflicts and playlists before transactional import. Source
 files and credentials remain untouched. Full original MyVLC workflow parity and
 the subsequent typed-library/catalog/comics releases remain open. See the
-[implementation status](docs/TANGERINE_IMPLEMENTATION.md),
+[implementation plan](docs/TANGERINE_MASTER_IMPLEMENTATION_PLAN.md),
 [feature matrix](docs/MYVLC_FEATURE_MATRIX.md), and
 [compatibility baseline](docs/TANGERINE_BASELINE.md).
 
@@ -56,7 +58,7 @@ platform validation, and the remaining MyVLC capabilities to port.
 - Import folders recursively, refresh manually, cancel scans, and watch supported
   desktop filesystems with debouncing and a manual-refresh fallback.
 - Natural lesson ordering, visible missing lessons/sections, metadata editing,
-  same-type file relinking, and moved-root relinking from Library refresh.
+  same-type file relinking, and moved-root relinking in Library settings.
 - Full SHA-256 file identity calculated off the UI thread. Unambiguous moves keep
   progress; ambiguous duplicates do not inherit another lesson's history.
 - Video/audio controls, track selection, external subtitles, completion,
@@ -64,7 +66,7 @@ platform validation, and the remaining MyVLC capabilities to port.
   progress saves. Completed lessons remain completed during replay unless changed
   manually.
 - PDF page, zoom, offset and fit controls; text search; positioned notes/bookmarks.
-  Scanned pages require an external OCR tool to become searchable.
+  On macOS, reader controls can recognize text on a scanned page using Apple Vision.
 - Search across libraries, sections, filenames, lessons, notes, and bookmarks.
   SQLite filters and caps results rather than loading the whole database per query.
 - Light/dark themes, responsive sidebar/rail/bottom navigation, keyboard controls,
@@ -109,6 +111,38 @@ Android/iOS can import individual files into app storage and connect to another
 server. Persistent arbitrary-folder imports through mobile document providers
 are not implemented. Background audio
 services, OS picture-in-picture and offline media downloads are not integrated.
+
+## Preview installation
+
+The `v1.0.0-preview.1` checkpoint has macOS universal, Debian 13 x64 and Fedora
+44 x64 installers. Windows x64 compilation and its Inno Setup installer still
+need target verification. The Windows EPUB renderer requires Microsoft Edge
+WebView2 Runtime. Android requires API 24 or later and an enabled Android
+System WebView. iOS requires iOS 15 or later, uses WKWebView and requests local
+network access when pairing or hosting. Mobile hosting runs while Tangerine is open.
+
+On Debian 13, use APT to install the downloaded package and resolve its runtime dependencies.
+
+```sh
+sudo apt install ./Tangerine-1.0.0-preview.1-linux-x64.deb
+```
+
+On Fedora 44, enable the `philn/wpewebkit` COPR for the EPUB renderer and use DNF
+for the installation. Fedora's `dnf5-plugins` package provides the COPR command.
+DNF prompts before enabling the repository and installing packages. [DNF COPR documentation](https://dnf5.readthedocs.io/en/latest/dnf5_plugins/copr.8.html)
+
+```sh
+sudo dnf install dnf5-plugins
+sudo dnf copr enable philn/wpewebkit fedora-44-x86_64
+sudo dnf install ./Tangerine-1.0.0-preview.1-fedora44-x64.rpm
+```
+
+For macOS distribution, build the release app with a Developer ID Application
+identity and hardened runtime enabled. Set `TANGERINE_MACOS_NOTARY_PROFILE` to
+the name of a stored notarytool keychain profile when running
+`scripts/package-macos.sh`. The packaging script submits and staples the DMG
+before placing it in `dist`. The profile and credentials stay in the keychain.
+[Apple notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
 
 ## Development and verification
 

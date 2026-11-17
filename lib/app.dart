@@ -142,6 +142,7 @@ final _router = GoRouter(
     GoRoute(
       path: '/book/:itemId',
       builder: (context, state) => BookReaderScreen(
+        key: ValueKey(state.uri.toString()),
         itemId: state.pathParameters['itemId']!,
         initialPage: int.tryParse(state.uri.queryParameters['page'] ?? ''),
         initialStudyAnchor: state.uri.queryParameters['study'],
@@ -150,6 +151,7 @@ final _router = GoRouter(
     GoRoute(
       path: '/pdf/:itemId',
       builder: (context, state) => PdfReaderScreen(
+        key: ValueKey(state.uri.toString()),
         itemId: state.pathParameters['itemId']!,
         initialPage: int.tryParse(state.uri.queryParameters['page'] ?? ''),
         initialStudyAnchor: state.uri.queryParameters['study'],
@@ -157,13 +159,17 @@ final _router = GoRouter(
     ),
     GoRoute(
       path: '/photo/:itemId',
-      builder: (context, state) =>
-          PhotoSlideshowScreen(initialItemId: state.pathParameters['itemId']!),
+      builder: (context, state) => PhotoSlideshowScreen(
+        key: ValueKey(state.uri.toString()),
+        initialItemId: state.pathParameters['itemId']!,
+      ),
     ),
     GoRoute(
       path: '/resource/:itemId',
-      builder: (context, state) =>
-          ResourceScreen(itemId: state.pathParameters['itemId']!),
+      builder: (context, state) => ResourceScreen(
+        key: ValueKey(state.uri.toString()),
+        itemId: state.pathParameters['itemId']!,
+      ),
     ),
   ],
 );

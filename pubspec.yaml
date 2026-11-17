@@ -67,6 +67,8 @@ dependency_overrides:
   # Repository-owned Swift compatibility fixes; see the package PATCHES.md.
   flutter_inappwebview_forge_macos:
     path: packages/flutter_inappwebview_forge_macos
+  flutter_inappwebview_forge_windows:
+    path: packages/flutter_inappwebview_forge_windows
 
 dev_dependencies:
   flutter_test:

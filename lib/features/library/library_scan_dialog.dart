@@ -49,11 +49,12 @@ class _LibraryScanState extends ConsumerState<_LibraryScan> {
         final result = await indexer.scanRootFolder(
           rootFolderPath: widget.root!,
           title: widget.name!,
+          initialKind: widget.kind!,
+          verifyContents: true,
           cancellationToken: _token,
           onProgress: progress,
         );
         _id = result.libraryId;
-        await catalog.setLibraryKind(_id!, widget.kind!);
         _message =
             '${result.importedItems} files indexed${result.errors.isEmpty ? '' : ' · ${result.errors.length} need attention'}';
       } else {
@@ -74,6 +75,7 @@ class _LibraryScanState extends ConsumerState<_LibraryScan> {
               title: library.title,
               existingLibraryId: library.id,
               source: source,
+              verifyContents: true,
               cancellationToken: _token,
               onProgress: progress,
             );

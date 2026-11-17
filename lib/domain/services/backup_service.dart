@@ -10,26 +10,28 @@ class BackupService {
   const BackupService(this.database);
 
   final AppDatabase database;
+  static const _maximumBytes = 64 * 1024 * 1024;
 
   Future<String?> exportBackup() async {
     final snapshot = await database.exportData();
-    final bytes = Uint8List.fromList(
-      utf8.encode(const JsonEncoder.withIndent('  ').convert(snapshot)),
-    );
+    final bytes = Uint8List.fromList(utf8.encode(jsonEncode(snapshot)));
+    if (bytes.length > _maximumBytes) {
+      throw const FormatException(
+        'This backup exceeds the 64 MiB restore limit.',
+      );
+    }
+    final mobile = Platform.isAndroid || Platform.isIOS;
     final path = await FilePicker.platform.saveFile(
-      bytes: bytes,
+      bytes: mobile ? bytes : null,
       dialogTitle: 'Export Tangerine backup',
       fileName: 'tangerine-backup-${_dateStamp()}.json',
       type: FileType.custom,
       allowedExtensions: const ['json'],
     );
     if (path == null) return null;
-    if (Platform.isAndroid || Platform.isIOS) return path;
+    if (mobile) return path;
     final target = path.toLowerCase().endsWith('.json') ? path : '$path.json';
-    await File(target).writeAsString(
-      const JsonEncoder.withIndent('  ').convert(snapshot),
-      flush: true,
-    );
+    await File(target).writeAsBytes(bytes, flush: true);
     return target;
   }
 
@@ -44,12 +46,21 @@ class BackupService {
     final path = picked?.files.single.path;
     if (path == null) return null;
     final file = File(path);
-    if (await file.length() > 64 * 1024 * 1024) {
+    if (await file.length() > _maximumBytes) {
       throw const FormatException(
         'This backup is too large to restore safely.',
       );
     }
-    final decoded = jsonDecode(await file.readAsString());
+    final bytes = BytesBuilder(copy: false);
+    await for (final chunk in file.openRead()) {
+      if (bytes.length + chunk.length > _maximumBytes) {
+        throw const FormatException(
+          'This backup is too large to restore safely.',
+        );
+      }
+      bytes.add(chunk);
+    }
+    final decoded = jsonDecode(utf8.decode(bytes.takeBytes()));
     if (decoded is! Map<String, dynamic>) {
       throw const FormatException('This is not a valid Tangerine backup.');
     }

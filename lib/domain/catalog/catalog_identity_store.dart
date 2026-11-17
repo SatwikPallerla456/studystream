@@ -97,13 +97,7 @@ class CatalogIdentityStore {
   }
 
   Future<void> backfill() async {
-    final missing = await db
-        .customSelect(
-          'SELECT i.id FROM items i LEFT JOIN playable_representations r ON r.item_id=i.id WHERE r.id IS NULL',
-        )
-        .get();
-    for (final row in missing) {
-      final item = (await db.getItemById(row.data['id'] as String))!;
+    await for (final item in _missingCatalogItems('playable_representations')) {
       final hints = localHints(item),
           now = DateTime.now().millisecondsSinceEpoch;
       final work = 'local:${item.id}', edition = 'edition:${item.id}';
@@ -179,14 +173,27 @@ class CatalogIdentityStore {
       }
       await db.setSetting('catalog.localHints.version', '5');
     }
-    final unindexed = await db
-        .customSelect(
-          'SELECT i.id FROM items i LEFT JOIN catalog_facets f ON f.item_id=i.id WHERE f.item_id IS NULL',
-        )
-        .get();
-    for (final row in unindexed) {
-      final item = await db.getItemById(row.data['id'] as String);
-      if (item != null) await reindex(item);
+    await for (final item in _missingCatalogItems('catalog_facets')) {
+      await reindex(item);
+    }
+  }
+
+  Stream<Item> _missingCatalogItems(String table) async* {
+    var cursor = '';
+    while (true) {
+      final rows = await db
+          .customSelect(
+            '''SELECT i.* FROM items i WHERE i.id>?
+        AND NOT EXISTS (SELECT 1 FROM $table c WHERE c.item_id=i.id)
+        ORDER BY i.id LIMIT 200''',
+            variables: [Variable(cursor)],
+          )
+          .get();
+      if (rows.isEmpty) return;
+      for (final row in rows) {
+        yield db.items.map(row.data);
+      }
+      cursor = rows.last.data['id'] as String;
     }
   }
 

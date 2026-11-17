@@ -180,8 +180,11 @@ class TechnicalMediaAnalyzer {
   Future<Map<String, dynamic>> analyze(
     Item item, {
     bool Function()? isCurrent,
+    Future<bool> Function()? canPublish,
   }) {
-    final work = _tail.then((_) => _analyze(item, isCurrent: isCurrent));
+    final work = _tail.then(
+      (_) => _analyze(item, isCurrent: isCurrent, canPublish: canPublish),
+    );
     _tail = work.then<void>((_) {}, onError: (Object _, StackTrace __) {});
     return work;
   }
@@ -189,6 +192,7 @@ class TechnicalMediaAnalyzer {
   Future<Map<String, dynamic>> _analyze(
     Item item, {
     bool Function()? isCurrent,
+    Future<bool> Function()? canPublish,
   }) async {
     if (!supports(item))
       throw const FormatException('Analyze this file on its host device.');
@@ -238,9 +242,11 @@ class TechnicalMediaAnalyzer {
       final current = await db.getItemById(item.id);
       if (current == null ||
           current.filePath != item.filePath ||
+          current.itemType != item.itemType ||
           current.fileSize != item.fileSize ||
           current.modifiedAt != item.modifiedAt ||
           current.unavailable ||
+          await canPublish?.call() == false ||
           isCurrent?.call() == false ||
           _revision(current) != _revision(item))
         throw const FormatException(

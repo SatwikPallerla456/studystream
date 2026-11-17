@@ -16,7 +16,11 @@ class LibraryOrganization {
   const LibraryOrganization(this.db);
   final AppDatabase db;
   static const version = 2;
-  Future<void> organize(Item item, {required bool Function() isCurrent}) async {
+  Future<void> organize(
+    Item item, {
+    required bool Function() isCurrent,
+    Future<bool> Function()? canPublish,
+  }) async {
     final before = await File(item.filePath).stat();
     if (before.type != FileSystemEntityType.file ||
         (item.fileSize != null && before.size != item.fileSize) ||
@@ -89,18 +93,6 @@ class LibraryOrganization {
         }
       }
     }
-    final metadata = await MediaCatalogRepository(db).metadata(item);
-    if ({'audiobooks', 'podcasts'}.contains(metadata['category'])) {
-      if (tags['artist'] != null) tags['author'] = tags['artist'];
-      if (tags['album'] != null) tags['series'] = tags['album'];
-    }
-    if (metadata['category'] == 'musicVideos' && tags['artist'] == null) {
-      final match = RegExp(
-        r'^(.{1,120}?) - (.{1,200})$',
-      ).firstMatch(p.basenameWithoutExtension(item.filename));
-      if (match != null)
-        tags.addAll({'artist': match[1]!.trim(), 'title': match[2]!.trim()});
-    }
     final after = await File(item.filePath).stat();
     if (!isCurrent()) throw const FormatException('Organization cancelled');
     if (after.type != FileSystemEntityType.file ||
@@ -116,8 +108,27 @@ class LibraryOrganization {
           current.filePath != item.filePath ||
           current.fingerprint != item.fingerprint ||
           current.modifiedAt != item.modifiedAt ||
+          current.fileSize != item.fileSize ||
+          current.relativePath != item.relativePath ||
+          current.itemType != item.itemType ||
           current.unavailable)
         throw const FormatException('Organization source changed');
+      final metadata = await MediaCatalogRepository(db).metadata(current);
+      if ({'audiobooks', 'podcasts'}.contains(metadata['category'])) {
+        if (tags['artist'] != null) tags['author'] = tags['artist'];
+        if (tags['album'] != null) tags['series'] = tags['album'];
+      }
+      if (metadata['category'] == 'musicVideos' && tags['artist'] == null) {
+        final match = RegExp(
+          r'^(.{1,120}?) - (.{1,200})$',
+        ).firstMatch(p.basenameWithoutExtension(item.filename));
+        if (match != null) {
+          tags.addAll({'artist': match[1]!.trim(), 'title': match[2]!.trim()});
+        }
+      }
+      if (await canPublish?.call() == false || !isCurrent()) {
+        throw const FormatException('Organization cancelled');
+      }
       await db.customStatement(
         'INSERT INTO embedded_tags(id,library_id,item_id,content_revision,payload,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET content_revision=excluded.content_revision,payload=excluded.payload,updated_at=excluded.updated_at',
         [

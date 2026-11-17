@@ -7,13 +7,14 @@ import '../../data/db/app_database.dart';
 import 'technical_media.dart';
 import 'automatic_catalog_identification.dart';
 import 'library_organization.dart';
+import 'media_probe.dart';
 
 /// Device-local execution state, never exported as user/catalog sync state.
 class LibraryProcessingStore {
   const LibraryProcessingStore(this.db);
   final AppDatabase db;
   static String signature(Item item) =>
-      '${item.fingerprint}:${item.fileSize}:${item.modifiedAt}';
+      '${item.itemType}:${item.fingerprint}:${item.fileSize}:${item.modifiedAt}:${item.filePath}:${item.relativePath}';
   static Future<void> createTables(AppDatabase db) async {
     await db.customStatement(
       '''CREATE TABLE IF NOT EXISTS library_processing_jobs(
@@ -41,11 +42,17 @@ class LibraryProcessingStore {
   void notify() => db.notifyUpdates({TableUpdate.onTable(db.appSettings)});
   Future<void> enqueue(Item item, {bool force = false, String? only}) async {
     if (item.filePath.startsWith('remote:')) return;
-    for (final kind in [
+    if (force) MediaProbe.invalidate(item);
+    final kinds = [
       'organize',
       if (item.itemType == 'video') 'identify',
       if (TechnicalMediaAnalyzer.supports(item)) 'analyze',
-    ]) {
+    ];
+    await db.customStatement(
+      'DELETE FROM library_processing_jobs WHERE item_id=? AND kind NOT IN (${kinds.map((_) => '?').join(',')})',
+      [item.id, ...kinds],
+    );
+    for (final kind in kinds) {
       if (only != null && only != kind) continue;
       final version = kind == 'identify'
           ? AutomaticCatalogIdentification.version
@@ -95,8 +102,9 @@ class LibraryProcessingStore {
   }
 
   Future<void> retryFailures(String libraryId) async {
+    MediaProbe.clear();
     await db.customStatement(
-      "UPDATE library_processing_jobs SET state='queued',attempts=0,retry_at=0,error_code=NULL WHERE library_id=? AND state IN ('failed','deferred','unsupported')",
+      "UPDATE library_processing_jobs SET state='queued',attempts=0,retry_at=0,error_code=NULL,lease=NULL WHERE library_id=? AND state IN ('failed','deferred','unsupported')",
       [libraryId],
     );
     notify();
@@ -143,7 +151,7 @@ class LibraryProcessingService with WidgetsBindingObserver {
       _ticking = false,
       _seed = true,
       _suspended = false;
-  int _generation = 0, _holds = 0, _lastSeed = 0;
+  int _generation = 0, _holds = 0, _seedRevision = 0, _seedStarted = 0;
   String _cursor = '';
   final _paused = <String>{};
   bool _needsRecovery = false;
@@ -152,19 +160,17 @@ class LibraryProcessingService with WidgetsBindingObserver {
     if (_started || _disposed) return;
     _started = true;
     WidgetsBinding.instance.addObserver(this);
-    _items = db
-        .customSelect('SELECT COUNT(*) FROM items', readsFrom: {db.items})
-        .watch()
-        .listen((_) {
-          _seed = true;
-        }, onError: (Object _) {});
+    _items = db.tableUpdates(TableUpdateQuery.onTable(db.items)).listen((_) {
+      _seed = true;
+      _seedRevision++;
+    }, onError: (Object _) {});
     unawaited(_recover());
   }
 
   Future<void> _recover() async {
     try {
       await db.customStatement(
-        "UPDATE library_processing_jobs SET state='queued',lease=NULL WHERE state='running'",
+        "UPDATE library_processing_jobs SET state='queued',lease=NULL,attempts=MAX(0,attempts-1) WHERE state='running'",
       );
       store.notify();
     } catch (_) {
@@ -230,6 +236,7 @@ class LibraryProcessingService with WidgetsBindingObserver {
   }
 
   Future<void> _seedPage() async {
+    if (_cursor.isEmpty) _seedStarted = _seedRevision;
     final rows = await db
         .customSelect(
           "SELECT * FROM items WHERE id>? AND file_path NOT LIKE 'remote:%' ORDER BY id LIMIT 100",
@@ -238,8 +245,7 @@ class LibraryProcessingService with WidgetsBindingObserver {
         .get();
     if (rows.isEmpty) {
       _cursor = '';
-      _seed = false;
-      _lastSeed = DateTime.now().millisecondsSinceEpoch;
+      _seed = _seedStarted != _seedRevision;
       return;
     }
     await db.transaction(() async {
@@ -258,13 +264,13 @@ class LibraryProcessingService with WidgetsBindingObserver {
       if (_blocked) return;
       if (_needsRecovery) {
         await db.customStatement(
-          "UPDATE library_processing_jobs SET state='queued',lease=NULL WHERE state='running'",
+          "UPDATE library_processing_jobs SET state='queued',lease=NULL,attempts=MAX(0,attempts-1) WHERE state='running'",
         );
         _needsRecovery = false;
         store.notify();
       }
       final now = DateTime.now().millisecondsSinceEpoch;
-      if (_seed || now - _lastSeed > 30000) await _seedPage();
+      if (_seed) await _seedPage();
       final pauses = await db
           .customSelect(
             "SELECT key FROM app_settings WHERE key LIKE 'processing.pause:%' AND value='true'",
@@ -306,26 +312,57 @@ class LibraryProcessingService with WidgetsBindingObserver {
           !_blocked &&
           _generation == generation &&
           !_paused.contains(item.libraryId);
-      await db.customStatement(
-        "UPDATE library_processing_jobs SET state='running',lease=?,attempts=attempts+1,updated_at=? WHERE item_id=? AND kind=? AND signature=?",
-        [lease, now, item.id, kind, signature],
+      if (!current()) return;
+      final claimed = await db.customUpdate(
+        """UPDATE library_processing_jobs SET state='running',lease=?,attempts=attempts+1,updated_at=?
+        WHERE item_id=? AND kind=? AND signature=? AND version=? AND state=? AND attempts=? AND updated_at=?""",
+        variables: [
+          Variable(lease),
+          Variable(now),
+          Variable(item.id),
+          Variable(kind),
+          Variable(signature),
+          Variable(job['version'] as int),
+          Variable(job['state'] as String),
+          Variable(job['attempts'] as int),
+          Variable(job['updated_at'] as int),
+        ],
       );
+      if (claimed != 1) return;
+      Future<bool> canPublish() async {
+        if (!current()) return false;
+        final owned = await db
+            .customSelect(
+              '''SELECT 1 FROM library_processing_jobs j JOIN items i ON i.id=j.item_id
+          WHERE j.item_id=? AND j.kind=? AND j.lease=? AND j.state='running'
+          AND i.unavailable=0
+          AND NOT EXISTS(SELECT 1 FROM item_assets a JOIN library_sources s ON s.id=a.source_id
+                         WHERE a.item_id=i.id AND s.unavailable=1)
+          AND NOT EXISTS(SELECT 1 FROM app_settings p WHERE p.key='processing.pause:'||j.library_id AND p.value='true')''',
+              variables: [Variable(item.id), Variable(kind), Variable(lease)],
+            )
+            .getSingleOrNull();
+        return owned != null && current();
+      }
+
       store.notify();
       var state = 'complete';
       String? error;
       try {
         if (kind == 'organize') {
-          await LibraryOrganization(db).organize(item, isCurrent: current);
+          await LibraryOrganization(
+            db,
+          ).organize(item, isCurrent: current, canPublish: canPublish);
         } else if (kind == 'identify') {
           final result = await AutomaticCatalogIdentification(
             db,
-          ).run(item, isCurrent: current);
+          ).run(item, isCurrent: current, canPublish: canPublish);
           state = result.state;
           error = result.reason;
         } else {
           final data = await TechnicalMediaAnalyzer(
             db,
-          ).analyze(item, isCurrent: current);
+          ).analyze(item, isCurrent: current, canPublish: canPublish);
           state = data['analysisState'] as String;
           if (state == 'failed') error = 'parseFailed';
         }
@@ -338,13 +375,13 @@ class LibraryProcessingService with WidgetsBindingObserver {
             ? (kind == 'identify' ? 'providerUnavailable' : 'processingFailed')
             : null;
       }
-      if (!current()) {
+      if (!await canPublish()) {
         state = 'queued';
         error = null;
       }
       final attempts = job['attempts'] as int;
       await db.customStatement(
-        '''UPDATE library_processing_jobs SET state=?,error_code=?,retry_at=?,updated_at=?,
+        '''UPDATE library_processing_jobs SET state=?,error_code=?,retry_at=?,updated_at=?,lease=NULL,
         attempts=CASE WHEN ? IN ('queued','deferred') THEN MAX(0,attempts-1) ELSE attempts END WHERE item_id=? AND kind=? AND signature=? AND lease=?''',
         [
           state,
