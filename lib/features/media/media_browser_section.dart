@@ -153,6 +153,56 @@ class _MediaBrowserSectionState extends ConsumerState<MediaBrowserSection> {
         tag: _tag,
       )),
     );
+    if (widget.lockCategory &&
+        widget.emptyAction != null &&
+        catalogue.asData?.value.isEmpty == true &&
+        _search.text.isEmpty &&
+        !_favorites &&
+        _tag == null &&
+        _cursors.isEmpty) {
+      final category = LibraryKind.values.firstWhere(
+        (kind) => kind.name == _kind,
+      );
+      final theme = Theme.of(context);
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(
+          horizontal: AppSpace.lg,
+          vertical: AppSpace.xl,
+        ),
+        decoration: BoxDecoration(
+          color: context.studyColors.surfaceRaised,
+          border: Border.all(color: context.studyColors.outlineSoft),
+          borderRadius: BorderRadius.circular(AppRadius.xl),
+        ),
+        child: Column(
+          children: [
+            CircleAvatar(
+              radius: 28,
+              backgroundColor: theme.colorScheme.primaryContainer,
+              foregroundColor: theme.colorScheme.onPrimaryContainer,
+              child: Icon(widget.emptyIcon ?? Icons.folder_outlined, size: 28),
+            ),
+            const SizedBox(height: AppSpace.md),
+            Text(
+              'No ${category.label.toLowerCase()} yet',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.headlineSmall,
+            ),
+            const SizedBox(height: AppSpace.xs),
+            Text(
+              'Choose a folder to scan for titles.',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: AppSpace.lg),
+            widget.emptyAction!,
+          ],
+        ),
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -268,40 +318,6 @@ class _MediaBrowserSectionState extends ConsumerState<MediaBrowserSection> {
               return TextButton(
                 onPressed: () => setState(_reset),
                 child: const Text('Return to the first page'),
-              );
-            }
-            if (items.isEmpty &&
-                widget.emptyAction != null &&
-                _search.text.isEmpty &&
-                !_favorites &&
-                _tag == null) {
-              final name = LibraryKind.values
-                  .firstWhere((kind) => kind.name == _kind)
-                  .label
-                  .toLowerCase();
-              return Padding(
-                padding: const EdgeInsets.symmetric(vertical: 32),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Icon(
-                      widget.emptyIcon ?? Icons.folder_outlined,
-                      size: 48,
-                      color: Theme.of(context).colorScheme.primary,
-                    ),
-                    const SizedBox(height: 16),
-                    Text(
-                      'No $name yet',
-                      style: Theme.of(context).textTheme.titleLarge,
-                    ),
-                    const SizedBox(height: 8),
-                    const Text(
-                      'Add a source folder to scan and organise this collection.',
-                    ),
-                    const SizedBox(height: 16),
-                    widget.emptyAction!,
-                  ],
-                ),
               );
             }
             if (items.isEmpty) {

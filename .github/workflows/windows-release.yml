@@ -1,7 +1,7 @@
 name: Windows installer
 on:
   push:
-    branches: [codex/studystream-reliability]
+    branches: [codex/studystream-reliability, codex/windows-personal-release]
     paths: ['.github/workflows/windows-release.yml', 'packaging/windows.iss', 'scripts/check-release-bundle.py', 'lib/**', 'packages/**', 'windows/**', 'pubspec.*']
   workflow_dispatch:
 concurrency:
@@ -43,7 +43,7 @@ jobs:
           if (!(Test-Path "$root/sdk/include/vlc/vlc.h")) { throw 'VLC SDK missing' }
           "VLC_ROOT=$root" >> $env:GITHUB_ENV
       - run: flutter pub get --enforce-lockfile
-      - run: flutter build windows --release
+      - run: flutter build windows --release --verbose
       - name: Build installer
         shell: pwsh
         run: |

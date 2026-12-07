@@ -34,10 +34,9 @@ class _LibrarySetupState extends State<_LibrarySetup> {
   @override
   Widget build(BuildContext context) => StudyModalFrame(
     title: 'Add a library',
-    description:
-        'Name your library, choose its content, then connect a source folder.',
+    description: 'Choose a folder to scan. Your files stay where they are.',
     icon: mediaCategoryIcon(_kind),
-    maxWidth: 640,
+    maxWidth: 540,
     primaryAction: TangerineInteraction(
       enabled: _name.text.trim().isNotEmpty,
       child: FilledButton.icon(
@@ -60,7 +59,10 @@ class _LibrarySetupState extends State<_LibrarySetup> {
           TextField(
             controller: _name,
             maxLength: 200,
-            decoration: const InputDecoration(labelText: 'Library name'),
+            decoration: InputDecoration(
+              labelText: 'Library name',
+              counterText: _name.text.characters.length < 180 ? '' : null,
+            ),
             onChanged: (_) => setState(() {}),
           ),
           const SizedBox(height: AppSpace.md),
@@ -85,11 +87,6 @@ class _LibrarySetupState extends State<_LibrarySetup> {
               if (_name.text == _kind.label) _name.text = value.label;
               _kind = value;
             }),
-          ),
-          const SizedBox(height: AppSpace.md),
-          Text(
-            'Your files stay in their folder. Tangerine scans and organises them into this named library.',
-            style: Theme.of(context).textTheme.bodyMedium,
           ),
         ],
       ),
